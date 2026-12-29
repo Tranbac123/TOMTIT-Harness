@@ -9,6 +9,7 @@ import shlex
 import time
 from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
+from types import SimpleNamespace
 from urllib.parse import urlsplit
 
 from .constraints import absent, violations
@@ -337,11 +338,30 @@ def readable(contract):
     return contract.inputs + (tuple(contract.web.files.values()) if contract.web else ())
 
 
+def observed_attachment(contract, path):
+    """The link for a file name that is not an input, if exactly one link seen on the task site has that name.
+    Nothing is guessed: without such a link the result is None, and several of them are an error."""
+    name = PurePosixPath(path).name if isinstance(path, str) else ""
+    if not contract.web or path in readable(contract) or path in contract.web.links or not PurePosixPath(name).suffix:
+        return None
+    if "://" in path:  # a full address must have been seen exactly as given
+        return None
+    site = urlsplit(contract.web.start)
+    found = sorted(link for link in contract.web.links if (parts := urlsplit(link)).scheme == site.scheme
+                   and parts.netloc == site.netloc and PurePosixPath(parts.path).name == name)
+    if len(found) > 1:
+        raise ValueError(f"{len(found)} attachments are named {name}: " + " ".join(found[:5]) + ". Give the full address.")
+    return found[0] if found else None
+
+
 async def view_image(call, environment, contract, deadline):
     args = json.loads(call.function.arguments)
     if not isinstance(args, dict) or set(args) - {"path", "page"}:
         raise ValueError("view_image takes only path and page.")
     path, page = args.get("path"), args.get("page", 1)
+    if (link := observed_attachment(contract, path)) and link not in contract.web.files:
+        raise ValueError(f"This is the attachment {link}. Open it with web_read first, then view it by that address.")
+    path = link or path
     if contract.web and path in contract.web.files:
         path = contract.web.files[path]
     if (path not in readable(contract) or not path.lower().endswith(IMAGES + (".pdf",))
@@ -391,6 +411,10 @@ async def read_pdf(call, environment, contract, deadline):
     path, offset = args.get("path"), args.get("offset", 0)
     if not isinstance(path, str) or type(offset) is not int or offset < 0:
         raise ValueError("path must be a string and offset a whole number from 0.")
+    if link := observed_attachment(contract, path):
+        found = SimpleNamespace(function=SimpleNamespace(name="read_pdf", arguments=json.dumps({**args, "path": link})))
+        text, ok = await web_action(found, environment, contract.web, deadline)
+        return f"[{path} is not an input file. This is the attachment of that name: {link}]\n{text}", ok
     if contract.web and path in contract.web.links:
         return await web_action(call, environment, contract.web, deadline)
     if not path.lower().endswith(TEXTS):
