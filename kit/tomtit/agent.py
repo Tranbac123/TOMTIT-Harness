@@ -14,7 +14,7 @@ from harbor.models.trajectories.trajectory import Trajectory
 
 from .constraints import date_notes, requirements
 from .gui import CHECK, GUIDE, screen_action
-from .model import Model, size
+from .model import MODEL, REASONING, TEMPERATURE, Model, size
 from .tools import (
     MODULES, Contract, dispatch, execute, inspect_outputs, json_outputs, prepare, read_pdf, view_image,
     web_action,
@@ -196,7 +196,8 @@ class TomtitAgent(BaseAgent):
             agent={"name": self.name(), "version": self.version(), "model_name": model,
                    "tool_definitions": state.contract.tools() if state.contract else []},
             steps=state.steps,
-            extra={"status": state.status, "outputs_readable": bool(state.outputs) and state.verified,
+            extra={"configuration": {"model": MODEL, "reasoning": REASONING, "temperature": TEMPERATURE or "default"},
+                   "status": state.status, "outputs_readable": bool(state.outputs) and state.verified,
                    **({"completion": state.report} if state.report else {})},
         )
         tmp = self.logs_dir / "trajectory.json.tmp"
@@ -310,7 +311,9 @@ class TomtitAgent(BaseAgent):
             content = (message.content or "").replace(key, "[redacted]")
             step = {"step_id": len(state.steps) + 1, "source": "agent",
                     "message": content, "model_name": model.name,
-                    "extra": {"response_id": response.id, "finish_reason": choice.finish_reason}}
+                    "extra": {"response_id": response.id, "finish_reason": choice.finish_reason,
+                              "returned_model": getattr(response, "model", None),
+                              **({"retries": model.retries} if getattr(model, "retries", None) else {})}}
             if response.usage:
                 usage = response.usage
                 context.n_input_tokens = (context.n_input_tokens or 0) + usage.prompt_tokens
