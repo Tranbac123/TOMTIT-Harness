@@ -94,6 +94,50 @@ def test_local_driver(tmp_path):
     assert image is None and "after 1 actions" in text and "before repeating" in text
 
 
+def test_remote_driver(tmp_path):
+    """A small local server stands in for the screenshot and action addresses."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    received, shot = [], (Desk(tmp_path).root / "shot.png").read_bytes()
+    class Handler(BaseHTTPRequestHandler):
+        def reply(self, status, body):
+            self.send_response(status)
+            self.end_headers()
+            self.wfile.write(body)
+        def do_GET(self):
+            assert self.path == "/v1/screenshot" and self.headers["Authorization"] == "Bearer secret-token"
+            self.reply(200, shot)
+        def do_POST(self):
+            assert self.path == "/v1/action" and self.headers["Authorization"] == "Bearer secret-token"
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            received.append(body)
+            bad = body.get("text") == "bad"
+            self.reply(400 if bad else 200, b'{"error": "refused secret-token"}' if bad else b"{}")
+        def log_message(self, *args):
+            pass
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    (tmp_path / "token").write_text("secret-token")
+    env, gui = Desk.__new__(Desk), gui_scope(REMOTE)
+    env.root, gui.origin = tmp_path, f"http://127.0.0.1:{server.server_port}"
+    class Remote(Desk):
+        async def exec(self, command, cwd, timeout_sec):
+            return await super().exec(command.replace("/app/.gui_token", str(tmp_path / "token")), cwd, timeout_sec)
+    env.__class__ = Remote
+    def screen(actions):
+        return asyncio.run(screen_action(call("screen", note="n", actions=actions), env, gui, time.monotonic() + 25, execute))
+    text, image = screen([{"do": "double_click", "x": 1, "y": 2}, {"do": "drag", "x": 1, "y": 2, "to_x": 3, "to_y": 4},
+                          {"do": "type", "text": "Đã nhận"}, {"do": "key", "key": "ctrl+a"},
+                          {"do": "scroll", "x": 5, "y": 6, "amount": -2}])
+    assert image and "secret-token" not in text
+    assert received == [{"type": "double_click", "x": 1, "y": 2}, {"type": "drag", "x": 1, "y": 2, "to_x": 3, "to_y": 4},
+                        {"type": "type", "text": "Đã nhận"}, {"type": "key", "keys": "ctrl+a"},
+                        {"type": "scroll", "x": 5, "y": 6, "dy": -2}]
+    text, image = screen([{"do": "type", "text": "bad"}])
+    assert image is None and "refused" in text and "secret-token" not in text
+    server.shutdown()
+
+
 def test_finish_needs_outputs_actions_and_a_second_check():
     state = AgentState(Contract.parse(LOCAL + "Write /app/output/a.json"), [], time.monotonic() + 500)
     state.outputs = {"/app/output/a.json": "missing"}

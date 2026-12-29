@@ -176,7 +176,13 @@ def ask(path, body=None):
     except urllib.error.HTTPError as error:
         sys.exit('Screen refused the action: ' + error.read(300).decode('utf-8', 'replace').replace(token, ''))
 def remote(a):
-    ask('/v1/action', to_remote(a))
+    # Field names as reported by the address itself when a field is missing.
+    body = {'type': a['do'], **{k: a[k] for k in ('x', 'y', 'to_x', 'to_y', 'text') if k in a}}
+    if a['do'] == 'scroll':
+        body['dy'] = a['amount']
+    elif a['do'] == 'key':
+        body['keys'] = a['key']
+    ask('/v1/action', body)
 done = 0
 try:
     for a in request['actions']:
