@@ -125,6 +125,17 @@ def _arguments(raw):
     return {"raw": raw}
 
 
+def _reason(exc):
+    """Why a call was refused, in words the model can act on."""
+    if isinstance(exc, json.JSONDecodeError):
+        return f"The arguments are not valid JSON: {exc.msg} at character {exc.pos}."
+    if isinstance(exc, SyntaxError):
+        return f"Python syntax error at line {exc.lineno}: {exc.msg}."
+    if isinstance(exc, RecursionError):
+        return "The arguments are nested too deeply."
+    return str(exc)
+
+
 class TomtitAgent(BaseAgent):
     MODEL_CONNECTION = Terminus2.MODEL_CONNECTION
     capabilities = AgentCapabilities(base_url=True)
@@ -277,7 +288,7 @@ class TomtitAgent(BaseAgent):
                     image = None
                     try:
                         if len(calls) != 1 or choice.finish_reason != "tool_calls" or call.id in state.seen:
-                            raise ValueError("Invalid or repeated tool call")
+                            raise ValueError("Send exactly one new tool call per step.")
                         state.seen.add(call.id)
                         if call.function.name == "view_image":
                             text, image = await view_image(call, environment, state.contract, state.deadline)
@@ -304,14 +315,10 @@ class TomtitAgent(BaseAgent):
                             text, ok = text[:1500] + "\nSame call and same result as before. Change the approach.", False
                         else:
                             state.calls[signature] = text
-                    except (ValueError, SyntaxError, RecursionError):
-                        text, ok = ("Rejected. Remove unsupported imports. Only " + ", ".join(MODULES) + " allowed. "
-                                    "Use the read_pdf tool for PDF text. Use input_files and web_pages without importing. "
-                                    "Write directly to /app/output, which already exists.", False)
+                    except (ValueError, SyntaxError, RecursionError) as exc:
+                        text, ok = "Rejected, nothing ran. " + _reason(exc), False
                         if choice.finish_reason == "length":
                             text = "Truncated call. Split the code into short blocks using save_as and use."
-                        elif call.function.name.startswith("web_"):
-                            text = "Rejected. Use observed URLs or a permitted form with its visible fields only."
                     except TimeoutError:
                         text, ok = "Timed out. Inspect existing output before writing again.", False
                         if call.function.name == "run_shell":  # the outputs were not checked again

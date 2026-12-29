@@ -545,3 +545,47 @@ def test_batch_reports_unread_urls(tmp_path):
     text, ok = asyncio.run(web_action(call("web_read", urls=[SITE + p for p in ("/a", "/b", "/c")]), env, web,
                                       time.monotonic() + 15))
     assert ok and "Page A" in text and f"Request these again: {SITE}/b {SITE}/c" in text
+
+
+def refusal(run):
+    from tomtit.agent import _reason
+    with pytest.raises((ValueError, SyntaxError)) as error:
+        run()
+    return _reason(error.value)
+
+
+def test_refused_scripts_say_why():
+    from tomtit.tools import validate
+    def reason(command):
+        return refusal(lambda: validate(json.dumps({"command": command})))
+    assert "only comments" in reason("# I will read the page next")
+    assert "Import not available: requests" in reason("import requests\nrequests.get('x')")
+    assert "getattr is not available" in reason("getattr(x, 'y')")
+    assert "line 2" in reason("x = 1\nif x print(x)")
+    assert "no effect" in reason("42")
+    assert "12000" in reason("x = 1\n" * 3000)
+    assert "not valid JSON" in refusal(lambda: validate('{"command": '))
+
+
+def test_refused_web_calls_say_why():
+    contract = Contract.parse(f"Hãy xử lý {SITE}/list with /app/.session and write /app/output/report.json")
+    web = contract.web
+    def reason(name, **args):
+        return refusal(lambda: asyncio.run(web_action(call(name, **args), None, web, time.monotonic() + 9)))
+    shape = reason("web_read", urls=f'["{SITE}/list"], follow="/item/"')
+    assert "JSON array" in shape and "separate arguments" in shape
+    assert "1 to 40 URLs per call, not 41" in reason("web_read", urls=[SITE + "/list"] * 41)
+    unseen = reason("web_read", urls=[SITE + "/list", SITE + "/other"])
+    assert "1 of 2" in unseen and SITE + "/other" in unseen
+    assert "No form 1" in reason("web_submit", form=1, fields={})
+    web.forms.append([SITE + "/list", 0, SITE + "/save", {"code": "", "note": ""}])
+    assert "no field price" in reason("web_submit", form=1, fields={"price": "1"})
+    assert "must be strings: code" in reason("web_submit", form=1, fields={"code": ["1"]})
+    web.writable = False
+    assert "does not allow changes" in reason("web_submit", form=1, fields={"code": "1"})
+
+
+def test_lost_variable_gets_a_hint(tmp_path):
+    text, ok = asyncio.run(dispatch(call("run_shell", command="print(rows)"), Fixture(tmp_path),
+                                    Contract.parse("Write /app/output/report.json"), time.monotonic() + 20))
+    assert not ok and "NameError" in text and "do not persist" in text

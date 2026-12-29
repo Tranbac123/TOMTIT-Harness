@@ -193,27 +193,27 @@ class _DropUnused(ast.NodeTransformer):
 def validate(arguments):
     args = json.loads(arguments)
     if not isinstance(args, dict) or set(args) - {"command", "save_as", "use"}:
-        raise ValueError("Expected command, optional save_as and use")
+        raise ValueError("run_shell takes only command, save_as and use.")
     names = args.get("use", [])
     if not isinstance(names, list) or len(names) > 6:
-        raise ValueError("Invalid block list")
+        raise ValueError("use must be a JSON array of at most 6 saved block names.")
     for name in names + ([args["save_as"]] if "save_as" in args else []):
         if not isinstance(name, str) or not re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_]{0,31}", name):
-            raise ValueError("Invalid block name")
+            raise ValueError("Block names need 1 to 32 letters, digits or underscores, starting with a letter.")
     if len(set(names)) != len(names):
-        raise ValueError("Duplicate block name")
+        raise ValueError("Each saved block can appear only once in use.")
     if "command" not in args:
-        raise ValueError("Missing command")
+        raise ValueError("command is missing.")
     cmd = args["command"]
     if not isinstance(cmd, str) or not 1 <= len(cmd) <= 12000 or "\0" in cmd:
-        raise ValueError("Invalid command length or type")
+        raise ValueError("command must be a string of 1 to 12000 characters. Split longer code with save_as and use.")
     block = re.fullmatch(r"python3\s*<<\s*['\"]?PY['\"]?\s*\n(.*?)\nPY", cmd.strip(), re.S)
     if block:
         code = block[1]
     elif cmd.strip().startswith("python3"):
         parts = shlex.split(cmd)
         if len(parts) != 3 or parts[:2] != ["python3", "-c"]:
-            raise ValueError("Use a single python3 heredoc or python3 -c command")
+            raise ValueError("Pass Python source directly in command.")
         code = parts[2]
     else:
         code = cmd.strip()
@@ -221,23 +221,26 @@ def validate(arguments):
     cleaner = _DropUnused(tree)
     tree = cleaner.visit(tree)
     if not tree.body:
-        raise ValueError("Empty Python block")
+        raise ValueError("The command has only comments or unused imports, so nothing would run. "
+                         "Write statements, or call the other tool you need directly.")
     if all(isinstance(node, ast.Expr) and not isinstance(node.value, ast.Call) for node in tree.body):
-        raise ValueError("Expected executable Python statements")
+        raise ValueError("The command has no effect. Write executable Python statements.")
     for node in ast.walk(tree):
         if isinstance(node, (ast.Import, ast.ImportFrom)):
             modules = [n.name for n in node.names] if isinstance(node, ast.Import) else [node.module]
-            if getattr(node, "level", 0) or any(not m or m.split(".")[0] not in MODULES for m in modules):
-                raise ValueError("Unsupported import")
+            bad = [m or "." for m in modules if not m or m.split(".")[0] not in MODULES]
+            if getattr(node, "level", 0) or bad:
+                raise ValueError(f"Import not available: {', '.join(bad) or 'relative import'}. Use only "
+                                 f"{', '.join(MODULES)}. pdf_text, input_files and web_pages need no import.")
         if isinstance(node, ast.Name) and node.id in {
             "eval", "exec", "compile", "getattr", "setattr", "globals", "locals", "vars", "breakpoint",
         }:
-            raise ValueError("Dynamic execution disabled")
+            raise ValueError(f"{node.id} is not available. Write the code directly.")
         if isinstance(node, (ast.Attribute, ast.Name, ast.alias)):
             name = getattr(node, "attr", getattr(node, "id", getattr(node, "name", "")))
             if (name.startswith("_") and name != "_") or name in {
                 "os", "sys", "subprocess", "socket", "ctypes", "importlib", "builtins"}:
-                raise ValueError("Private or system access disabled")
+                raise ValueError(f"{name} is not available. System and private names are blocked.")
     if cleaner.changed:
         code = ast.unparse(ast.fix_missing_locations(tree))
         ast.parse(code)
@@ -327,17 +330,17 @@ def readable(contract):
 async def view_image(call, environment, contract, deadline):
     args = json.loads(call.function.arguments)
     if not isinstance(args, dict) or set(args) - {"path", "page"}:
-        raise ValueError("Expected path and optional page")
+        raise ValueError("view_image takes only path and page.")
     path, page = args.get("path"), args.get("page", 1)
     if contract.web and path in contract.web.files:
         path = contract.web.files[path]
     if (path not in readable(contract) or not path.lower().endswith(IMAGES + (".pdf",))
             or type(page) is not int or page < 1 or (page != 1 and not path.lower().endswith(".pdf"))):
-        raise ValueError("Use an image or PDF from the input inventory")
+        raise ValueError("view_image needs the exact path of an input image or PDF, and a page number for PDFs only.")
     result = await execute(environment, _VIEW, [path, str(page)], deadline)
     data = (result.stdout or "").strip()
     if result.return_code or not data or len(data) > 4_000_000:
-        raise ValueError("Image unavailable or page out of bounds")
+        raise ValueError("The image could not be opened, or the PDF has no such page.")
     jpeg = base64.b64decode(data, validate=True)
     if not (jpeg.startswith(b"\xff\xd8") and jpeg.endswith(b"\xff\xd9")):
         raise ValueError("Incomplete image")
@@ -347,14 +350,14 @@ async def view_image(call, environment, contract, deadline):
 async def read_pdf(call, environment, contract, deadline):
     args = json.loads(call.function.arguments)
     if not isinstance(args, dict) or set(args) - {"path", "offset"}:
-        raise ValueError("Expected path and optional offset")
+        raise ValueError("read_pdf takes only path and offset.")
     path, offset = args.get("path"), args.get("offset", 0)
     if not isinstance(path, str) or type(offset) is not int or offset < 0:
-        raise ValueError("Use a document from the input inventory")
+        raise ValueError("path must be a string and offset a whole number from 0.")
     if contract.web and path in contract.web.links:
         return await web_action(call, environment, contract.web, deadline)
     if not path.lower().endswith(TEXTS):
-        raise ValueError("Use a document from the input inventory")
+        raise ValueError(f"read_pdf opens only {', '.join(TEXTS)} inputs. Use run_shell or view_image for other files.")
     if path not in readable(contract):
         return "Not an input file. Use an exact path from input_files or a full observed attachment URL.", False
     code = ("print(pdf_text(" + repr(path) + "))" if path.lower().endswith(".pdf")
@@ -544,29 +547,42 @@ except Exception:
 async def web_action(call, environment, web, deadline):
     args = json.loads(call.function.arguments)
     if not web or not isinstance(args, dict):
-        raise ValueError("Web unavailable")
+        raise ValueError("No website is available for this task." if not web else "Arguments must be a JSON object.")
     if call.function.name == "read_pdf":
         args = {"urls": [args["path"]], "offset": args.get("offset", 0)}
     posting = call.function.name == "web_submit"
     if posting:
         idx, fields = args.get("form"), args.get("fields")
-        if (not web.writable or set(args) != {"form", "fields"} or type(idx) is not int
-                or not 1 <= idx <= len(web.forms) or not isinstance(fields, dict)
-                or not all(isinstance(v, str) for v in fields.values())):
-            raise ValueError("Invalid form submission")
+        if not web.writable:
+            raise ValueError("This task does not allow changes on the site.")
+        if set(args) != {"form", "fields"} or not isinstance(fields, dict):
+            raise ValueError('web_submit takes form (a number) and fields (an object), such as '
+                             '{"form": 1, "fields": {"name": "value"}}.')
+        if type(idx) is not int or not 1 <= idx <= len(web.forms):
+            raise ValueError(f"No form {idx}. Forms seen so far: {len(web.forms)}. Read the page that shows the form.")
         form = web.forms[idx - 1]
-        if not set(fields) <= set(form[3]) or len(json.dumps(fields)) > 8000:
-            raise ValueError("Unexpected form fields")
+        if unknown := set(fields) - set(form[3]):
+            raise ValueError(f"Form {idx} has no field {', '.join(sorted(unknown))}. Its fields: {', '.join(form[3])}.")
+        if wrong := [k for k, v in fields.items() if not isinstance(v, str)]:
+            raise ValueError(f"Field values must be strings: {', '.join(wrong)}.")
+        if len(json.dumps(fields)) > 8000:
+            raise ValueError("The field values exceed 8000 characters.")
         signature = json.dumps([form[:3], fields], sort_keys=True)
         if signature in web.submitted:
-            raise ValueError("Duplicate submission")
+            raise ValueError("This exact submission was already sent. Read the page again to see its effect.")
         web.submitted.add(signature)
         request = {"urls": [form[0]], "form": form, "fields": fields}
     else:
         urls = args.get("urls")
         if (set(args) - {"urls", "offset", "follow"} or not isinstance(urls, list)
-                or not 1 <= len(urls) <= MAX_PAGES or not all(isinstance(u, str) and u in web.links for u in urls)):
-            raise ValueError("Use a listed link")
+                or not all(isinstance(u, str) for u in urls)):
+            raise ValueError('urls must be a JSON array of strings, and follow and offset are separate arguments, '
+                             f'such as {{"urls": ["{web.start}"], "follow": "/path/"}}.')
+        if not 1 <= len(urls) <= MAX_PAGES:
+            raise ValueError(f"web_read takes 1 to {MAX_PAGES} URLs per call, not {len(urls)}. Split them.")
+        if unseen := [u for u in urls if u not in web.links]:
+            raise ValueError(f"{len(unseen)} of {len(urls)} URLs did not appear as a link on any page read so far: "
+                             + " ".join(u[:200] for u in unseen[:3]) + ". Read the page that links to them first.")
         request = {"urls": urls}
         if "follow" in args:
             prefix = args["follow"]
@@ -575,15 +591,15 @@ async def web_action(call, environment, web, deadline):
             if isinstance(prefix, str) and prefix.startswith("http://"):
                 parts = urlsplit(prefix)
                 if parts.netloc != urlsplit(web.start).netloc or parts.query or parts.fragment:
-                    raise ValueError("Follow only links on the task origin")
+                    raise ValueError("follow must stay on the task site and have no query.")
                 prefix = parts.path
             if not isinstance(prefix, str) or not re.fullmatch(r"/[\w./-]{2,150}", prefix):
-                raise ValueError("Expected a path prefix")
+                raise ValueError("follow must be a path prefix of at least 3 characters, such as /orders/.")
             # After a site change the cached lists may be out of date.
             request.update(follow=prefix, limit=MAX_PAGES, reuse=not web.submitted)
     offset = args.get("offset", 0)
     if type(offset) is not int or offset < 0:
-        raise ValueError("Invalid offset")
+        raise ValueError("offset must be a whole number from 0.")
     # Large pages are slow to parse. Reading stops early enough to report what is still unread.
     limit = min(60, deadline - time.monotonic())
     request["budget"] = max(5, limit - 20)
@@ -778,11 +794,12 @@ async def dispatch(call, environment, contract, deadline, blocks=None):
     blocks = {} if blocks is None else blocks
     names = options.get("use", [])
     if any(name not in blocks for name in names):
-        raise ValueError("Unknown block")
+        raise ValueError("No saved block named " + ", ".join(n for n in names if n not in blocks) +
+                         ". Saved: " + (", ".join(blocks) or "none") + ".")
     if names:
         code = "\n".join([*(blocks[name] for name in names), code])
         if len(code) > 36000:
-            raise ValueError("Combined script too long")
+            raise ValueError("The command and its saved blocks exceed 36000 characters. Use fewer blocks.")
     args = ["\n".join(contract.scope), "\n".join(contract.outputs), code]
     if contract.web:
         args.append("web")
@@ -794,6 +811,8 @@ async def dispatch(call, environment, contract, deadline, blocks=None):
         return ("Timed out. The command was stopped and may have written only part of its files. "
                 "Process less data per call.", False)
     output = (result.stdout or "") + (result.stderr or "")
+    if result.return_code and "NameError: name" in output:
+        output += "\nVariables do not persist between calls. Define it here, or use a block kept with save_as."
     if len(output) > 5000:
         output = output[:3000] + "\n[truncated]\n" + output[-1900:]
     if result.return_code == 0 and "save_as" in options:
