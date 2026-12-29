@@ -111,7 +111,10 @@ def test_remote_driver(tmp_path):
             assert self.path == "/v1/action" and self.headers["Authorization"] == "Bearer secret-token"
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             received.append(body)
-            bad = body.get("text") == "bad"
+            # The rules the real address reported: keys is a list of strings, dy a whole number up to 10.
+            keys, dy = body.get("keys", ["a"]), body.get("dy", 1)
+            bad = (body.get("text") == "bad" or not isinstance(keys, list) or {"Prior", "Next"} & set(keys)
+                   or not 1 <= abs(dy) <= 10)
             self.reply(400 if bad else 200, b'{"error": "refused secret-token"}' if bad else b"{}")
         def log_message(self, *args):
             pass
@@ -128,13 +131,14 @@ def test_remote_driver(tmp_path):
         return asyncio.run(screen_action(call("screen", note="n", actions=actions), env, gui, time.monotonic() + 25, execute))
     text, image = screen([{"do": "double_click", "x": 1, "y": 2}, {"do": "drag", "x": 1, "y": 2, "to_x": 3, "to_y": 4},
                           {"do": "type", "text": "Đã nhận"}, {"do": "key", "key": "ctrl+a"},
-                          {"do": "scroll", "x": 5, "y": 6, "amount": -2}])
+                          {"do": "key", "key": "pagedown"}, {"do": "scroll", "x": 5, "y": 6, "amount": -12}])
     assert image and "secret-token" not in text
     assert received == [{"type": "double_click", "x": 1, "y": 2}, {"type": "drag", "x": 1, "y": 2, "to_x": 3, "to_y": 4},
-                        {"type": "type", "text": "Đã nhận"}, {"type": "key", "keys": "ctrl+a"},
+                        {"type": "type", "text": "Đã nhận"}, {"type": "key", "keys": ["ctrl", "a"]},
+                        {"type": "key", "keys": ["pagedown"]}, {"type": "scroll", "x": 5, "y": 6, "dy": -10},
                         {"type": "scroll", "x": 5, "y": 6, "dy": -2}]
     text, image = screen([{"do": "type", "text": "bad"}])
-    assert image is None and "refused" in text and "secret-token" not in text
+    assert image is None and "refused action 1" in text and "secret-token" not in text
     server.shutdown()
 
 
