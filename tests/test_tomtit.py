@@ -400,3 +400,39 @@ def test_quota_window_is_shared(monkeypatch):
         with pytest.raises(TimeoutError):
             await second._reserve(100, time.monotonic() + 5)
     asyncio.run(scenario())
+
+
+def test_timed_out_command_is_stopped(tmp_path):
+    from tomtit.tools import execute, inspect_outputs
+    env = Fixture(tmp_path)
+    contract = Contract.parse("Write /app/output/report.json")
+    (tmp_path / "output").mkdir()
+    late = tmp_path / "late"
+    script = f"import time\ntime.sleep(3)\nopen({str(late)!r}, 'w').write('x')"
+    with pytest.raises(TimeoutError):
+        asyncio.run(execute(env, script, [], time.monotonic() + 3.5))
+    time.sleep(2.5)
+    assert not late.exists()  # nothing happens after the caller gave up
+    # A half-written file is reported, so it can never count as verified.
+    slow = call("run_shell", command="f = open('/app/output/report.json', 'w')\nf.write('{\"a\": ')\nf.flush()\n"
+                                     "while True: pass")
+    text, ok = asyncio.run(dispatch(slow, env, contract, time.monotonic() + 5.5))
+    assert not ok and "only part of its files" in text
+    assert asyncio.run(inspect_outputs(env, contract, time.monotonic() + 9)) == {"/app/output/report.json": "unreadable"}
+
+
+def test_environment_timeout_and_uncertain_submission():
+    from tomtit.tools import execute
+    async def expired(**kwargs):
+        raise RuntimeError("Command timed out after 1 seconds")
+    env = SimpleNamespace(exec=expired)
+    with pytest.raises(TimeoutError):
+        asyncio.run(execute(env, "", [], time.monotonic() + 5))
+    url = "http://shop.local:8080/home"
+    web = Contract.parse(f"Hãy xử lý {url} with /app/.session and write /app/output/report.json").web
+    web.forms.append([url, 0, url + "/change", {"id": ""}])
+    submit = call("web_submit", form=1, fields={"id": "123"})
+    text, ok = asyncio.run(web_action(submit, env, web, time.monotonic() + 5))
+    assert not ok and "outcome unknown" in text
+    with pytest.raises(ValueError):  # never sent twice
+        asyncio.run(web_action(submit, env, web, time.monotonic() + 5))

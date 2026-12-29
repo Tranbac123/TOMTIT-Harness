@@ -531,8 +531,13 @@ async def web_action(call, environment, web, deadline):
     offset = args.get("offset", 0)
     if type(offset) is not int or offset < 0:
         raise ValueError("Invalid offset")
-    result = await execute(environment, _WEB, [json.dumps(request)], deadline)
-    if result.return_code:
+    try:
+        result = await execute(environment, _WEB, [json.dumps(request)], deadline)
+    except TimeoutError:
+        if not posting:
+            raise
+        result = None
+    if result is None or result.return_code:
         return ("POST outcome unknown. Re-read the page before any further action." if posting
                 else "Web read failed. Try a single observed page."), False
     pages = json.loads(result.stdout)
@@ -666,14 +671,25 @@ print(json.dumps(report))
 """
 
 
-async def execute(environment, script, args, deadline):
-    limit = min(30, int(deadline - time.monotonic()))
+async def execute(environment, script, args, deadline, cap=30):
+    limit = min(cap, int(deadline - time.monotonic()))
     if limit < 1:
         raise TimeoutError("Task deadline reached")
-    script = "import sys\nsys.path.insert(0, '/tmp/tomtit-deps')\n" + script
+    # The runner only stops waiting for a slow command. The alarm also ends the process in the task,
+    # so it cannot change files or the site later.
+    script = (f"import signal, sys\nsignal.alarm({max(1, limit - 2)})\n"
+              "sys.path.insert(0, '/tmp/tomtit-deps')\n" + script)
     command = shlex.join(["python3", "-I", "-B", "-c", script, *args])
-    async with asyncio.timeout(limit):
-        return await environment.exec(command=command, cwd="/app", timeout_sec=limit)
+    try:
+        async with asyncio.timeout(limit):
+            result = await environment.exec(command=command, cwd="/app", timeout_sec=limit)
+    except RuntimeError as exc:
+        if "timed out" in str(exc):  # raised by the environment when its own timer fires first
+            raise TimeoutError("Command time limit reached") from None
+        raise
+    if result.return_code in (-14, 142):  # SIGALRM
+        raise TimeoutError("Command time limit reached")
+    return result
 
 
 async def dispatch(call, environment, contract, deadline, blocks=None):
@@ -692,7 +708,13 @@ async def dispatch(call, environment, contract, deadline, blocks=None):
     args = ["\n".join(contract.scope), "\n".join(contract.outputs), code]
     if contract.web:
         args.append("web")
-    result = await execute(environment, _WRAPPER, args, deadline)
+    try:
+        result = await execute(environment, _WRAPPER, args, deadline)
+    except TimeoutError:
+        if deadline - time.monotonic() < 2:
+            raise
+        return ("Timed out. The command was stopped and may have written only part of its files. "
+                "Process less data per call.", False)
     output = (result.stdout or "") + (result.stderr or "")
     if len(output) > 5000:
         output = output[:3000] + "\n[truncated]\n" + output[-1900:]

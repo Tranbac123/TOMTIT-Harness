@@ -314,6 +314,9 @@ class TomtitAgent(BaseAgent):
                             text = "Rejected. Use observed URLs or a permitted form with its visible fields only."
                     except TimeoutError:
                         text, ok = "Timed out. Inspect existing output before writing again.", False
+                        if call.function.name == "run_shell":  # the outputs were not checked again
+                            state.verified = False
+                            state.outputs = dict.fromkeys(state.outputs, "unknown")
                     failures = 0 if ok else failures + 1
                     if failures == 3:
                         text += "\nThree steps without progress. Use a different tool or a simpler step."
