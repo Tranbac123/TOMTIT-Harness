@@ -370,9 +370,31 @@ async def read_pdf(call, environment, contract, deadline):
     return chunk, True
 
 
+# Page cache, written only by _WEB. One JSON line per page, so a stopped request keeps what it has
+# read. A later line for the same page replaces the earlier one.
+_PAGES = """
+def load_pages():
+    import json, os
+    pages = {}
+    if os.path.isfile('/tmp/tomtit-pages.json'):
+        with open('/tmp/tomtit-pages.json', encoding='utf-8') as f:
+            for line in f:
+                try:
+                    page = json.loads(line)
+                    pages[page.pop('url')] = page
+                except ValueError:  # blank, or cut off by a timeout
+                    pass
+    return pages
+"""
+_SEEN = _PAGES + """
+import json
+print(json.dumps([{'url': u, 'links': p.get('links', []), 'file': p.get('file')} for u, p in load_pages().items()]))
+"""
+
 # The session, hidden fields and response headers stay inside the task.
 _WEB = """
-import hashlib, json, re, sys, urllib.parse as url, urllib.request as http
+import hashlib, json, re, sys, time, urllib.parse as url, urllib.request as http
+start = time.monotonic()
 from bs4 import BeautifulSoup
 from pathlib import Path
 request = json.loads(sys.argv[1])
@@ -425,8 +447,8 @@ def fields(form):
 def describe(address, page):
     if isinstance(page, dict):
         return {'url':address, 'links':[], 'forms':[], 'tables':[], **page}
-    tables = [[[' '.join(cell.stripped_strings) for cell in row.select('th,td')]
-               for row in table.select('tr')] for table in page.select('table')]
+    tables = [[[' '.join(cell.stripped_strings) for cell in row.find_all(['th', 'td'])]
+               for row in table.find_all('tr')] for table in page.find_all('table')]
     for tag in page.select('script,style,template,[hidden],input[type=hidden]'):
         if tag.name != 'input':
             tag.decompose()
@@ -465,25 +487,43 @@ def submit():
     data = [(e['name'],e.get('value','')) for e in form.select('input[type=hidden][name]')]
     data.extend(supplied.items())
     return describe(*fetch(action, url.urlencode(data).encode()))
+pages, unread, failed = [], [], []
+def keep(page):
+    line = json.dumps(page, ensure_ascii=False)
+    if cookie in line or cookie.partition('=')[2] in line:
+        sys.exit('Session redacted')
+    line = json.dumps({k: page[k] for k in ('url','text','links','tables','file') if k in page}, ensure_ascii=False)
+    with open('/tmp/tomtit-pages.json', 'a', encoding='utf-8') as cache:
+        cache.write('\\n' + line + '\\n')
+    page.pop('tables')
+    pages.append(page)
+def read(addresses):
+    for address in addresses:
+        if time.monotonic() - start > request.get('budget', 40):
+            unread.append(address)
+            continue
+        try:
+            page = describe(*fetch(address))
+        except Exception:
+            failed.append(address)
+        else:
+            keep(page)
 try:
-    pages = [submit()] if 'form' in request else [describe(*fetch(a)) for a in request['urls']]
+    if 'form' in request:
+        keep(submit())
+    else:
+        read(request['urls'])
     prefix = request.get('follow')
     if prefix:
         visited = set(request['visited']) | set(request['urls'])
         links = dict.fromkeys(link for page in pages for link in page['links']
                               if url.urlsplit(link).path.startswith(prefix) and link not in visited)
-        for link in list(links)[:24]:
-            pages.append(describe(*fetch(link)))
-    output = json.dumps(pages, ensure_ascii=False)
-    if cookie in output or cookie.partition('=')[2] in output:
-        sys.exit('Session redacted')
-    cache = Path('/tmp/tomtit-pages.json')
-    data = json.loads(cache.read_text()) if cache.exists() else {}
-    for page in pages:
-        data[page['url']] = {k:page[k] for k in ('text','links','tables','file') if k in page}
-        page.pop('tables')
-    cache.write_text(json.dumps(data,ensure_ascii=False))
-    print(json.dumps(pages,ensure_ascii=False))
+        read(list(links)[:24])
+    if not pages:
+        sys.exit('Nothing read')
+    if unread or failed:
+        pages.append({'unread': unread, 'failed': failed})
+    print(json.dumps(pages, ensure_ascii=False))
 except Exception:
     sys.exit('Web request failed')
 """
@@ -531,16 +571,20 @@ async def web_action(call, environment, web, deadline):
     offset = args.get("offset", 0)
     if type(offset) is not int or offset < 0:
         raise ValueError("Invalid offset")
+    # Large pages are slow to parse. Reading stops early enough to report what is still unread.
+    limit = min(60, deadline - time.monotonic())
+    request["budget"] = max(5, limit - 20)
     try:
-        result = await execute(environment, _WEB, [json.dumps(request)], deadline)
+        result = await execute(environment, _WEB, [json.dumps(request)], deadline, cap=30 if posting else 60)
     except TimeoutError:
         if not posting:
-            raise
+            return await recover(environment, web, request["urls"], deadline)
         result = None
     if result is None or result.return_code:
         return ("POST outcome unknown. Re-read the page before any further action." if posting
                 else "Web read failed. Try a single observed page."), False
     pages = json.loads(result.stdout)
+    rest = pages.pop() if "url" not in pages[-1] else {}
     summary = []
     for page in pages:
         web.visited.add(page["url"])
@@ -564,18 +608,37 @@ async def web_action(call, environment, web, deadline):
     chunk = text[offset:offset+8000]
     if len(text) > offset+8000:
         chunk += f"\n[Truncated. Read with offset={offset+8000}]"
+    if rest.get("unread"):
+        chunk += "\n[Out of time. Request these again: " + " ".join(rest["unread"]) + "]"
+    if rest.get("failed"):
+        chunk += "\n[Could not be read: " + " ".join(rest["failed"]) + "]"
     return f"Cached {len(web.visited)} pages in web_pages.\n" + chunk, True
+
+
+async def recover(environment, web, urls, deadline):
+    """Register the pages and links that a stopped request had already read and cached."""
+    result = await execute(environment, _SEEN, [], deadline)
+    if result.return_code:
+        return "Web read timed out. Request fewer pages.", False
+    before = set(web.visited)
+    for page in json.loads(result.stdout):
+        web.visited.add(page["url"])
+        web.links.update(page["links"])
+        if page["file"]:
+            web.files[page["url"]] = page["file"]
+    unread = [u for u in urls if u not in web.visited - before]  # an old copy is not a new read
+    text = f"Timed out. {len(web.visited)} pages are cached in web_pages and their links can be read with web_read."
+    if unread:
+        text += "\nNot read in this call: " + " ".join(unread)
+    return text, len(web.visited) > len(before)
 
 
 # Run inside the official container only. Limit accidental reads/writes even for
 # dynamically assembled paths. openpyxl needs private scratch space to save.
-_WRAPPER = "import os, sys, tempfile, json, shutil" + _WALK + """
+_WRAPPER = "import os, sys, tempfile, json, shutil" + _PAGES + _WALK + """
 scope, outputs = sys.argv[1].splitlines(), sys.argv[2].splitlines()
 inputs = walk(scope)
-web_pages = {}
-if len(sys.argv) > 4 and os.path.isfile('/tmp/tomtit-pages.json'):
-    with open('/tmp/tomtit-pages.json') as f:
-        web_pages = json.load(f)
+web_pages = load_pages() if len(sys.argv) > 4 else {}
 if any(p.endswith('.xlsx') for p in inputs + outputs):
     import openpyxl
 if any(p.lower().endswith('.pdf') for p in inputs):

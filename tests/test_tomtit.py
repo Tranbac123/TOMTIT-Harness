@@ -436,3 +436,76 @@ def test_environment_timeout_and_uncertain_submission():
     assert not ok and "outcome unknown" in text
     with pytest.raises(ValueError):  # never sent twice
         asyncio.run(web_action(submit, env, web, time.monotonic() + 5))
+
+
+class Site(Fixture):
+    """Runs the web script in a real process against synthetic pages: path -> (seconds, html)."""
+
+    def __init__(self, root, pages):
+        super().__init__(root)
+        self.pages = pages
+        (root / ".session").write_text("session=synthetic-value")
+
+    async def exec(self, command, cwd, timeout_sec):
+        stub = ("class Stub:\n"
+                "    def open(self, req, timeout):\n"
+                "        from io import BytesIO\n"
+                "        from email.message import Message\n"
+                f"        delay, html = json.loads(Path({str(self.root / 'site.json')!r}).read_text())[url.urlsplit(req.full_url).path]\n"
+                "        time.sleep(delay)\n"
+                "        response = BytesIO(html.encode()); response.headers = Message()\n"
+                "        response.headers['Content-Type'] = 'text/html'; response.geturl = lambda: req.full_url\n"
+                f"        open({str(self.root / 'requests')!r}, 'a').write(req.full_url + '\\n')\n"
+                "        return response\n"
+                "opener = Stub()\n")
+        (self.root / "site.json").write_text(json.dumps(self.pages))
+        command = shlex.join(a.replace("opener = http.build_opener(http.ProxyHandler({}), Redirect)\n", stub)
+                             .replace("/tmp/tomtit-pages.json", str(self.root / "pages.json"))
+                             for a in shlex.split(command))
+        return await super().exec(command, cwd, timeout_sec)
+
+    @property
+    def requests(self):
+        path = self.root / "requests"
+        return path.read_text().split() if path.exists() else []
+
+
+SITE = "http://shop.local:8080"
+
+
+def site_contract():
+    return Contract.parse(f"Read {SITE}/list with /app/.session and write /app/output/report.json")
+
+
+def test_links_survive_a_timeout(tmp_path):
+    rows = "".join(f'<tr><td><a href="/item/{i}">Item {i}</a></td><td>{i * 10}</td></tr>' for i in range(5000))
+    env = Site(tmp_path, {"/list": (0, f"<table>{rows}</table><a href='http://other.local/x'>Out</a>"),
+                          "/slow": (30, "Never"), "/item/4321": (0, "<p>Detail 4321</p>")})
+    contract = site_contract()
+    web = contract.web
+    web.links.add(SITE + "/slow")
+    text, ok = asyncio.run(web_action(call("web_read", urls=[SITE + "/list", SITE + "/slow"]), env, web,
+                                      time.monotonic() + 9.5))
+    assert "Timed out" in text
+    assert ok and "Not read in this call: " + SITE + "/slow" in text
+    # Observed links stay usable, others stay blocked.
+    text, ok = asyncio.run(web_action(call("web_read", urls=[SITE + "/item/4321"]), env, web, time.monotonic() + 20))
+    assert ok and "Detail 4321" in text
+    for unseen in (SITE + "/item/5000", SITE + "/admin", "http://other.local/x"):
+        with pytest.raises(ValueError):
+            asyncio.run(web_action(call("web_read", urls=[unseen]), env, web, time.monotonic() + 20))
+    # The whole table is available to scripts, and scripts cannot change the cache.
+    count = call("run_shell", command=f"print(len(web_pages['{SITE}/list']['tables'][0]))")
+    text, ok = asyncio.run(dispatch(count, env, contract, time.monotonic() + 20))
+    assert ok and "5000" in text
+    forge = call("run_shell", command=f"open('{tmp_path}/pages.json', 'a').write('x')")
+    assert not asyncio.run(dispatch(forge, env, contract, time.monotonic() + 20))[1]
+
+
+def test_one_failed_page_keeps_the_others(tmp_path):
+    env = Site(tmp_path, {"/list": (0, '<a href="/a">A</a><a href="/gone">Gone</a>'), "/a": (0, "<p>Page A</p>")})
+    web = site_contract().web
+    asyncio.run(web_action(call("web_read", urls=[SITE + "/list"]), env, web, time.monotonic() + 20))
+    text, ok = asyncio.run(web_action(call("web_read", urls=[SITE + "/gone", SITE + "/a"]), env, web,
+                                      time.monotonic() + 20))
+    assert ok and "Page A" in text and "Could not be read: " + SITE + "/gone" in text
