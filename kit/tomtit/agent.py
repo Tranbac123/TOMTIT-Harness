@@ -12,9 +12,11 @@ from harbor.environments.base import BaseEnvironment
 from harbor.models.agent.context import AgentContext
 from harbor.models.trajectories.trajectory import Trajectory
 
+from .constraints import date_notes, requirements
 from .model import Model, size
 from .tools import (
-    MAX_PAGES, MODULES, Contract, dispatch, inspect_outputs, prepare, read_pdf, view_image, web_action,
+    MAX_PAGES, MODULES, Contract, dispatch, inspect_outputs, json_outputs, prepare, read_pdf, view_image,
+    web_action,
 )
 
 BUDGET = 565  # seconds. The runner stops the agent at 600.
@@ -43,6 +45,9 @@ requirement of the task and each rule you read: keys, types, formats, counts, ex
 totals. For changes made on the site, reread the affected pages. Correct anything wrong. Do not repeat a
 change that already took effect."""
 
+RECHECK = """The site was changed after your last reading of it. Read the affected pages once more and confirm that
+each change took effect exactly once and nothing else changed. Do not repeat a change that took effect."""
+
 
 @dataclass
 class AgentState:
@@ -59,6 +64,10 @@ class AgentState:
     calls: dict = field(default_factory=dict)  # tool and arguments -> last result
     changes: int = 0  # accepted form submissions
     audited: bool = False
+    instruction: str = ""
+    requirements: list = field(default_factory=list)  # stated forms of labelled text, each with its source
+    unconfirmed: bool = False  # the site was changed and not read again since
+    reminded: bool = False
     started: float = field(default_factory=time.monotonic)
     pace: list = field(default_factory=list)  # seconds taken by recent steps, waiting included
 
@@ -174,6 +183,8 @@ class TomtitAgent(BaseAgent):
         messages = [{"role": "system", "content": SYSTEM},
                     {"role": "user", "content": instruction.replace(key, "[redacted]")}]
         state = AgentState(None, messages, time.monotonic() + BUDGET)
+        state.instruction = instruction
+        state.requirements = requirements(instruction, "instruction")
         state.steps = [{"step_id": i, "source": m["role"], "message": m["content"]}
                        for i, m in enumerate(messages, 1)]
         try:
@@ -235,6 +246,16 @@ class TomtitAgent(BaseAgent):
                 state.status = "interrupted"
             self.save_trajectory(state, model.name)
 
+    async def _notes(self, state, environment):
+        if '"' not in state.instruction or not state.contract.outputs:
+            return ""
+        try:
+            data = await json_outputs(environment, state.contract, state.deadline)
+        except (TimeoutError, ValueError):
+            return ""
+        notes = [n for path, value in data.items() for n in date_notes(state.instruction, path, value)]
+        return "\nCheck these values: " + "; ".join(notes) if notes else ""
+
     async def _loop(self, state, model, environment, context, key):
         failures, auditing = 0, False
         for _ in range(MAX_STEPS):
@@ -245,7 +266,8 @@ class TomtitAgent(BaseAgent):
             state.compact()
             tools = state.contract.tools()
             if state.phase() == "finalize":
-                tools = [t for t in tools if t["function"]["name"] in ("run_shell", "web_submit")]
+                tools = [t for t in tools if t["function"]["name"] in ("run_shell", "web_submit")
+                         or state.unconfirmed and t["function"]["name"] == "web_read"]
             response = await model.complete(state.messages, tools, not state.verified or auditing, state.deadline)
             if not response.id or not response.id.strip() or not response.choices:
                 raise ValueError("Missing VNPT response ID or choices")
@@ -282,9 +304,14 @@ class TomtitAgent(BaseAgent):
                     if evidence and not state.audited and state.deadline - time.monotonic() > 90:
                         state.audited = auditing = True
                         state.messages += [{"role": "assistant", "content": content or "Done."},
-                                           {"role": "user", "content": AUDIT}]
+                                           {"role": "user", "content": AUDIT + await self._notes(state, environment)}]
                         continue
-                    state.status = "completed"
+                    if state.unconfirmed and not state.reminded and state.deadline - time.monotonic() > 60:
+                        state.reminded = auditing = True
+                        state.messages += [{"role": "assistant", "content": content or "Done."},
+                                           {"role": "user", "content": RECHECK}]
+                        continue
+                    state.status = "completed_unconfirmed_change" if state.unconfirmed else "completed"
                     return
                 state.messages.append({"role": "user", "content": "Use the tool to create and verify the output."})
                 failures += 1
@@ -305,9 +332,16 @@ class TomtitAgent(BaseAgent):
                         elif call.function.name == "read_pdf":
                             text, ok = await read_pdf(call, environment, state.contract, state.deadline)
                             if ok:
-                                state.documents.add(step["tool_calls"][0]["arguments"]["path"])
+                                path = step["tool_calls"][0]["arguments"]["path"]
+                                state.documents.add(path)
+                                state.requirements += [r for r in requirements(text, path) if r not in state.requirements]
                         elif call.function.name in ("web_read", "web_submit"):
-                            text, ok = await web_action(call, environment, state.contract.web, state.deadline)
+                            text, ok = await web_action(call, environment, state.contract.web, state.deadline,
+                                                        state.requirements)
+                            if call.function.name == "web_submit":
+                                state.unconfirmed = True  # also when the outcome is unknown
+                            elif ok:
+                                state.unconfirmed = False
                             if ok and call.function.name == "web_submit":
                                 state.changes += 1
                         else:

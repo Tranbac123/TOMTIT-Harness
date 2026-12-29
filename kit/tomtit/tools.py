@@ -11,6 +11,8 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
 from urllib.parse import urlsplit
 
+from .constraints import absent, violations
+
 
 TOOLS = [{"type": "function", "function": {
     "name": "run_shell",
@@ -79,6 +81,7 @@ class Web:
     visited: set = field(default_factory=set)
     forms: list = field(default_factory=list)
     submitted: set = field(default_factory=set)
+    questioned: set = field(default_factory=set)  # submissions refused once for the model to confirm
     files: dict = field(default_factory=dict)
 
     def __post_init__(self):
@@ -520,6 +523,10 @@ def submit():
     supplied = request['fields']
     if not set(supplied) <= visible or not set(supplied) <= set(controls):
         raise ValueError('Invalid fields')
+    known = ' '.join(p.get('text', '') for p in load_pages().values()) + str(controls) + str(page)
+    unseen = [c for c in request['codes'] if c.strip() not in known]
+    if unseen:
+        sys.exit('UNSEEN ' + ', '.join(unseen))
     data = [(e['name'],e.get('value','')) for e in form.select('input[type=hidden][name]')]
     data.extend(supplied.items())
     return describe(*fetch(action, url.urlencode(data).encode()))
@@ -597,7 +604,20 @@ async def kept_urls(name, environment, web, deadline):
     return unread
 
 
-async def web_action(call, environment, web, deadline):
+def check_payload(fields, form, required):
+    """Compare the exact outgoing text with the stated requirements. Returns errors and questions."""
+    errors, questions = [], []
+    for value in fields.values():
+        errors += violations(value, [r for r in required if r.source == "instruction"])
+        questions += violations(value, [r for r in required if r.source != "instruction"])
+    text = max(fields.values(), key=len, default="")
+    stated = [r for r in required if r.source == "instruction"]
+    if stated and ("\n" in text or len(text) > 120) and (missing := absent(text, stated)):
+        questions.append("the text has no line labelled " + ", ".join(missing))
+    return errors, questions
+
+
+async def web_action(call, environment, web, deadline, required=()):
     args = json.loads(call.function.arguments)
     if not web or not isinstance(args, dict):
         raise ValueError("No website is available for this task." if not web else "Arguments must be a JSON object.")
@@ -623,8 +643,19 @@ async def web_action(call, environment, web, deadline):
         signature = json.dumps([form[:3], fields], sort_keys=True)
         if signature in web.submitted:
             raise ValueError("This exact submission was already sent. Read the page again to see its effect.")
+        errors, questions = check_payload(fields, form, required)
+        if errors:
+            raise ValueError("Not sent. " + "; ".join(errors) + ".")
+        confirmed = signature in web.questioned
+        if questions and not confirmed:
+            web.questioned.add(signature)
+            raise ValueError("Not sent yet: " + "; ".join(questions) + ". Correct it. If it is right as it is, send the "
+                             "same call again.")
         web.submitted.add(signature)
-        request = {"urls": [form[0]], "form": form, "fields": fields}
+        # Codes and addresses should come from the site or a document, not from memory.
+        codes = [] if confirmed else [v for v in fields.values() if re.fullmatch(
+            r"[A-Z]{1,8}-[\w-]*\d[\w-]*|[\w.+-]+@[\w-]+(\.[\w-]+)+", v.strip())]
+        request = {"urls": [form[0]], "form": form, "fields": fields, "codes": codes}
     else:
         left = 0
         if "urls_from" in args:
@@ -668,6 +699,11 @@ async def web_action(call, environment, web, deadline):
         if not posting:
             return await recover(environment, web, request["urls"], deadline)
         result = None
+    if posting and result and result.return_code and "UNSEEN " in (result.stderr or ""):
+        web.submitted.discard(signature)
+        web.questioned.add(signature)
+        raise ValueError(f"Not sent yet: {result.stderr.split('UNSEEN ', 1)[1].strip()[:300]} does not appear on any page "
+                         "read so far. Correct it. If it comes from a document, send the same call again.")
     if result is None or result.return_code:
         return ("POST outcome unknown. Re-read the page before any further action." if posting
                 else "Web read failed. Try a single observed page."), False
@@ -929,6 +965,16 @@ async def inspect_outputs(environment, contract, deadline):
     if result.return_code:
         return dict.fromkeys(contract.outputs, "unknown")
     return json.loads(result.stdout)
+
+
+async def json_outputs(environment, contract, deadline):
+    """Contents of the JSON outputs by path, for advice about value forms."""
+    paths = [p for p in contract.outputs if p.endswith(".json")]
+    script = ("import json\ndata = {}\nfor path in sys.argv[1:]:\n    try:\n        text = open(path, encoding='utf-8-sig')"
+              ".read(200000)\n        data[path] = json.loads(text)\n    except (OSError, ValueError):\n        pass\n"
+              "print(json.dumps(data))")
+    result = await execute(environment, script, paths, deadline)
+    return json.loads(result.stdout) if not result.return_code else {}
 
 
 async def verify(environment, contract, deadline):
