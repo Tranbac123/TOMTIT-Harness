@@ -678,9 +678,9 @@ async def web_action(call, environment, web, deadline, required=()):
             raise ValueError("Not sent yet: " + "; ".join(questions) + ". Correct it. If it is right as it is, send the "
                              "same call again.")
         web.submitted.add(signature)
-        # Codes and addresses should come from the site or a document, not from memory.
-        codes = [] if confirmed else [v for v in fields.values() if re.fullmatch(
-            r"[A-Z]{1,8}-[\w-]*\d[\w-]*|[\w.+-]+@[\w-]+(\.[\w-]+)+", v.strip())]
+        # An e-mail address should come from the site or a document, not from memory. A code may follow from the
+        # request, such as another size of a product, and the site checks it.
+        codes = [] if confirmed else [v for v in fields.values() if re.fullmatch(r"[\w.+-]+@[\w-]+(\.[\w-]+)+", v.strip())]
         request = {"urls": [form[0]], "form": form, "fields": fields, "codes": codes}
     else:
         left = 0
@@ -730,8 +730,9 @@ async def web_action(call, environment, web, deadline, required=()):
     if posting and result and result.return_code and "UNSEEN " in message:
         web.submitted.discard(signature)
         web.questioned.add(signature)
-        raise ValueError(f"Not sent yet: {message.split('UNSEEN ', 1)[1].strip()[:300]} does not appear on any page "
-                         "read so far. Correct it. If it comes from a document, send the same call again.")
+        raise ValueError(f"Not sent yet: {message.split('UNSEEN ', 1)[1].strip()[:300]} is not on the pages read so "
+                         "far. Check it for a typing error. If it comes from the task or a document, it is fine: send the "
+                         "same call again.")
     if result is None or result.return_code:
         return ("POST outcome unknown. Re-read the page before any further action." if posting
                 else "Web read failed. Try a single observed page."), False

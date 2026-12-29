@@ -633,9 +633,9 @@ def test_rejected_failed_and_uncertain_submissions_differ(tmp_path):
     act("web_read", urls=[SITE + "/list"])
     posts = lambda: sum(u.endswith("/save") for u in env.requests)
     with pytest.raises(ValueError, match="Not sent yet"):  # refused before sending, may be sent later
-        act("web_submit", form=1, fields={"ref": "XY-99"})
+        act("web_submit", form=1, fields={"ref": "xy@example.com"})
     assert posts() == 0 and not contract.web.submitted
-    assert act("web_submit", form=1, fields={"ref": "XY-99"})[1] and posts() == 1
+    assert act("web_submit", form=1, fields={"ref": "xy@example.com"})[1] and posts() == 1
     del env.pages["/save"]  # the script now fails after the request was started
     text, ok = act("web_submit", form=1, fields={"ref": "plain"})
     assert not ok and "outcome unknown" in text

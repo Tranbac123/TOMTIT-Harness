@@ -93,11 +93,13 @@ def test_doubtful_submission_needs_one_confirmation(tmp_path):
     with pytest.raises(ValueError, match="no line labelled Ca"):
         act(form=1, fields=fields)
     assert sent(env) == 0 and act(form=1, fields=fields)[1] and sent(env) == 1
-    # A code that no page showed is questioned before it is sent.
-    fields = {"to": "an@example.com", "ref": "TH-99", "body": body()}
-    with pytest.raises(ValueError, match="TH-99 does not appear"):
+    # A code may follow from the request, such as another size, so it is sent. The site checks it.
+    assert act(form=1, fields={"to": "an@example.com", "ref": "TH-99", "body": body()})[1] and sent(env) == 2
+    # An address that no page showed is questioned once.
+    fields = {"to": "am@example.com", "ref": "TH-12", "body": body()}
+    with pytest.raises(ValueError, match="Not sent yet: am@example.com is not on the pages"):
         act(form=1, fields=fields)
-    assert sent(env) == 1 and act(form=1, fields=fields)[1] and sent(env) == 2
+    assert sent(env) == 2 and act(form=1, fields=fields)[1] and sent(env) == 3
 
 
 def test_short_forms_are_not_questioned(tmp_path):
