@@ -4,6 +4,7 @@ Two drivers share one tool. The local driver uses the X display inside the task 
 driver uses the screenshot and action addresses given in the instruction.
 """
 
+import base64
 import json
 import re
 from dataclasses import dataclass
@@ -21,7 +22,8 @@ KEY_NAMES = {"enter": "Return", "esc": "Escape", "del": "Delete", "pageup": "Pri
 SCREEN = {"type": "function", "function": {
     "name": "screen",
     "description": "Use the task's screen. Performs the actions in order and returns a new screenshot. "
-                   "Pass an empty actions list to only look. Coordinates are pixels of the full screen.",
+                   "Pass an empty actions list to only look. Positions run from 0 to 1000 across the last image "
+                   "you received: x from its left to its right edge, y from its top to its bottom edge.",
     "parameters": {"type": "object", "properties": {
         "note": {"type": "string", "description": "Facts just read from the screen that are needed later (codes, amounts, "
                                                   "dates, decisions), then the purpose of this step. Old screenshots are "
@@ -35,7 +37,8 @@ SCREEN = {"type": "function", "function": {
             "amount": {"type": "integer", "description": "scroll only: wheel steps, positive is down"},
             "seconds": {"type": "number", "description": "wait only"}}, "required": ["do"]}},
         "zoom": {"type": "array", "items": {"type": "integer"}, "minItems": 4, "maxItems": 4,
-                 "description": "Optional [left, top, right, bottom] of the screen to return enlarged, to read small text."}},
+                 "description": "Optional [left, top, right, bottom] of the full screen, each 0 to 1000, to return enlarged, "
+                                "to read small text or hit a small target."}},
         "required": ["note", "actions"], "additionalProperties": False},
 }}
 FINISH = {"type": "function", "function": {
@@ -51,7 +54,8 @@ FINISH = {"type": "function", "function": {
 GUIDE = """
 This task is done on a screen. Use only the screen tool for the application: look, click, type, and check the
 new screenshot after every step. Never look for its files, addresses or data any other way.
-Coordinates are pixels of the full screen, also after a zoom. Zoom into small text and stamps before deciding.
+Positions run from 0 to 1000 across the last image you received, also when it is an enlarged part. Zoom into
+small text and stamps before deciding, and into small targets that a click missed.
 Scroll or page through every list and document until you have seen its end. Before an action that cannot be
 undone, check on the screen that the right record is open and that the rule applies to it, and do that action
 alone in its step. If a step had no visible effect, look again before repeating it.
@@ -70,6 +74,19 @@ class Gui:
     width: int = 1280
     height: int = 800
     actions: int = 0  # accepted mouse and keyboard actions
+    view: tuple = (0, 0, 1000, 1000)  # part of the screen in the last image, 0 to 1000
+    thumb: bytes = b""  # small copy of the last full screen, to notice steps without effect
+
+    def pixel(self, x, y):
+        """Screen pixel of a position in the last image."""
+        left, top, right, bottom = self.view
+        across, down = left + x * (right - left) / 1000, top + y * (bottom - top) / 1000
+        return min(self.width - 1, round(across * self.width / 1000)), min(self.height - 1, round(down * self.height / 1000))
+
+    def same(self, thumb):
+        """Whether the screen looks as before. A blinking text cursor does not count."""
+        before, self.thumb = self.thumb, thumb
+        return bool(before) and sum(abs(a - b) > 16 for a, b in zip(before, thumb)) <= 3
 
 
 def gui_scope(instruction):
@@ -108,10 +125,9 @@ def plan(arguments, gui):
             value = item.get(name)
             if name in ("x", "to_x", "y", "to_y"):
                 if value is None and do == "scroll":
-                    value = (gui.width if name == "x" else gui.height) // 2
-                limit = gui.width if name.endswith("x") else gui.height
-                if not _whole(value) or not 0 <= value < limit:
-                    raise ValueError(f"{do} needs {name} as a whole number from 0 to {limit - 1}.")
+                    value = 500
+                if not _whole(value) or not 0 <= value <= 1000:
+                    raise ValueError(f"{do} needs {name} as a whole number from 0 to 1000.")
                 value = int(value)
             elif name == "text":
                 if not isinstance(value, str) or not 1 <= len(value) <= LIMITS["text"] or "\0" in value:
@@ -134,9 +150,9 @@ def plan(arguments, gui):
         actions.append(action)
     if zoom is not None:
         if (not isinstance(zoom, list) or len(zoom) != 4 or not all(_whole(v) for v in zoom)
-                or not (0 <= zoom[0] < zoom[2] <= gui.width and 0 <= zoom[1] < zoom[3] <= gui.height)
-                or zoom[2] - zoom[0] < 40 or zoom[3] - zoom[1] < 30):
-            raise ValueError("zoom must be [left, top, right, bottom] inside the screen, at least 40x30 pixels.")
+                or not (0 <= zoom[0] < zoom[2] <= 1000 and 0 <= zoom[1] < zoom[3] <= 1000)
+                or zoom[2] - zoom[0] < 40 or zoom[3] - zoom[1] < 40):
+            raise ValueError("zoom must be [left, top, right, bottom], each 0 to 1000, at least 40 apart.")
         zoom = [int(v) for v in zoom]
     return actions, zoom
 
@@ -212,13 +228,14 @@ except SystemExit:
 except Exception as error:
     sys.exit(f'Screen error after {done} actions: {type(error).__name__}')
 size = image.size
+thumb = base64.b64encode(image.convert('L').resize((160, 100), Image.BOX).tobytes()).decode('ascii')
 if request['zoom']:
     image = image.crop(request['zoom'])
     scale = min(3, 1280 / image.width, 960 / image.height)
     image = image.resize((round(image.width * scale), round(image.height * scale)), Image.LANCZOS)
 out = io.BytesIO()
 image.save(out, 'JPEG', quality=92)
-print(json.dumps({'size': size, 'image': base64.b64encode(out.getvalue()).decode('ascii')}))
+print(json.dumps({'size': size, 'thumb': thumb, 'image': base64.b64encode(out.getvalue()).decode('ascii')}))
 """
 
 
@@ -233,6 +250,18 @@ def describe(actions):
     return "; ".join(words) or "only looked"
 
 
+def _corner(point, gui):
+    return round(point[0] * gui.width / 1000), round(point[1] * gui.height / 1000)
+
+
+def in_pixels(action, gui):
+    action = dict(action)
+    for x, y in (("x", "y"), ("to_x", "to_y")):
+        if x in action:
+            action[x], action[y] = gui.pixel(action[x], action[y])
+    return action
+
+
 async def screen_action(call, environment, gui, deadline, execute, required=()):
     actions, zoom = plan(call.function.arguments, gui)
     notes = []
@@ -241,7 +270,8 @@ async def screen_action(call, environment, gui, deadline, execute, required=()):
             if wrong := violations(a["text"], [r for r in required if r.source == "instruction"]):
                 raise ValueError("Nothing was typed. " + "; ".join(wrong))
             notes += violations(a["text"], [r for r in required if r.source != "instruction"])
-    request = {"display": gui.display, "origin": gui.origin, "actions": actions, "zoom": zoom}
+    request = {"display": gui.display, "origin": gui.origin, "actions": [in_pixels(a, gui) for a in actions],
+               "zoom": [*_corner(zoom[:2], gui), *_corner(zoom[2:], gui)] if zoom else None}
     gui.actions += sum(a["do"] != "wait" for a in actions)
     try:
         result = await execute(environment, _SCREEN, [json.dumps(request, ensure_ascii=False)], deadline)
@@ -252,8 +282,13 @@ async def screen_action(call, environment, gui, deadline, execute, required=()):
         return f"{reason or 'Screen error.'} Look at the screen before repeating any action.", None
     shot = json.loads(result.stdout)
     gui.width, gui.height = shot["size"]
-    text = f"Did: {describe(actions)}. Screen {gui.width}x{gui.height}"
-    text += f", enlarged part {zoom}. Click with full-screen coordinates." if zoom else "."
+    gui.view = tuple(zoom) if zoom else (0, 0, 1000, 1000)
+    text = f"Did: {describe(actions)}."
+    if gui.same(base64.b64decode(shot["thumb"])) and any(a["do"] != "wait" for a in actions):
+        text += (" The screen looks the same as before, so this probably missed or had no effect. Do not repeat it "
+                 "unchanged. Zoom in on the target and click it there, or try another way.")
+    if zoom:
+        text += f" The image shows only the part {zoom} of the screen, enlarged. Positions now refer to this image."
     if notes:
         text += " Check the typed text: " + "; ".join(notes) + "."
     return text, "data:image/jpeg;base64," + shot["image"]
