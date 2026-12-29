@@ -22,16 +22,18 @@ KEY_NAMES = {"enter": "Return", "esc": "Escape", "del": "Delete", "pageup": "Pri
 SCREEN = {"type": "function", "function": {
     "name": "screen",
     "description": "Use the task's screen. Performs the actions in order and returns a new screenshot. "
-                   "Pass an empty actions list to only look. Positions run from 0 to 1000 across the last image "
-                   "you received: x from its left to its right edge, y from its top to its bottom edge.",
+                   "Pass an empty actions list to only look. Name each thing to click in target. It is then "
+                   "found on the last image you received.",
     "parameters": {"type": "object", "properties": {
         "note": {"type": "string", "description": "Facts just read from the screen that are needed later (codes, amounts, "
                                                   "dates, decisions), then the purpose of this step. Old screenshots are "
                                                   "removed, notes stay."},
         "actions": {"type": "array", "maxItems": LIMITS["actions"], "items": {"type": "object", "properties": {
             "do": {"type": "string", "enum": ["click", "double_click", "drag", "type", "key", "scroll", "wait"]},
-            "x": {"type": "integer"}, "y": {"type": "integer"},
-            "to_x": {"type": "integer", "description": "drag only"}, "to_y": {"type": "integer", "description": "drag only"},
+            "target": {"type": "string", "description": "click, double_click, drag and optionally scroll: the one thing "
+                       "meant, with its visible text and its place, such as: button \"Save\" below the form, or: "
+                       "status dropdown in the row of A-102"},
+            "to_target": {"type": "string", "description": "drag only: where to drop"},
             "text": {"type": "string", "description": "type only"},
             "key": {"type": "string", "description": "key only, such as Return, Tab, Escape, Next or ctrl+a"},
             "amount": {"type": "integer", "description": "scroll only: wheel steps, positive is down"},
@@ -40,6 +42,14 @@ SCREEN = {"type": "function", "function": {
                  "description": "Optional [left, top, right, bottom] of the full screen, each 0 to 1000, to return enlarged, "
                                 "to read small text or hit a small target."}},
         "required": ["note", "actions"], "additionalProperties": False},
+}}
+POINT = {"type": "function", "function": {
+    "name": "point",
+    "description": "Give the center of the target. Positions run from 0 to 1000 across the image: x from its left to its "
+                   "right edge, y from its top to its bottom edge.",
+    "parameters": {"type": "object", "properties": {
+        "visible": {"type": "boolean", "description": "Whether exactly this target is in the image."},
+        "x": {"type": "integer"}, "y": {"type": "integer"}}, "required": ["visible", "x", "y"]},
 }}
 FINISH = {"type": "function", "function": {
     "name": "finish",
@@ -54,8 +64,8 @@ FINISH = {"type": "function", "function": {
 GUIDE = """
 This task is done on a screen. Use only the screen tool for the application: look, click, type, and check the
 new screenshot after every step. Never look for its files, addresses or data any other way.
-Positions run from 0 to 1000 across the last image you received, also when it is an enlarged part. Zoom into
-small text and stamps before deciding, and into small targets that a click missed.
+A target must be visible in the last image. In a table, name the row and the column. When a click opens or moves
+something, look before the next click. Zoom into small text and stamps before deciding.
 Scroll or page through every list and document until you have seen its end. Before an action that cannot be
 undone, check on the screen that the right record is open and that the rule applies to it, and do that action
 alone in its step. If a step had no visible effect, look again before repeating it.
@@ -74,6 +84,7 @@ class Gui:
     width: int = 1280
     height: int = 800
     actions: int = 0  # accepted mouse and keyboard actions
+    image: str = ""  # the last image shown to the model
     view: tuple = (0, 0, 1000, 1000)  # part of the screen in the last image, 0 to 1000
     thumb: bytes = b""  # small copy of the last full screen, to notice steps without effect
 
@@ -120,8 +131,16 @@ def plan(arguments, gui):
         do = item.get("do") if isinstance(item, dict) else None
         if do not in needs:
             raise ValueError(f"Each action needs do, one of {', '.join(needs)}.")
-        action = {"do": do}
-        for name in needs[do].split():
+        action, names = {"do": do}, needs[do].split()
+        for name, x, y in (("target", "x", "y"), ("to_target", "to_x", "to_y")):
+            if x in names and item.get(name) is not None:
+                if not isinstance(item[name], str) or not 1 <= len(item[name].strip()) <= 300:
+                    raise ValueError(f"{name} needs a description of 1 to 300 characters.")
+                action[name] = item[name].strip()
+                names = [n for n in names if n not in (x, y)]
+            elif x in names and do != "scroll" and item.get(x) is None:
+                raise ValueError(f"{do} needs {name}.")
+        for name in names:
             value = item.get(name)
             if name in ("x", "to_x", "y", "to_y"):
                 if value is None and do == "scroll":
@@ -242,8 +261,8 @@ print(json.dumps({'size': size, 'thumb': thumb, 'image': base64.b64encode(out.ge
 def describe(actions):
     words = []
     for a in actions:
-        place = f" {a['x']},{a['y']}" if "x" in a else ""
-        extra = {"drag": lambda: f" to {a['to_x']},{a['to_y']}", "type": lambda: f" {a['text'][:60]!r}",
+        place = (f" {a['target']!r}" if "target" in a else "") + (f" at {a['x']},{a['y']}" if "x" in a else "")
+        extra = {"drag": lambda: f" to {a.get('to_target', '')!r} at {a['to_x']},{a['to_y']}", "type": lambda: f" {a['text'][:60]!r}",
                  "key": lambda: " " + a["key"], "scroll": lambda: f" by {a['amount']}",
                  "wait": lambda: f" {a['seconds']}s"}.get(a["do"], lambda: "")()
         words.append(a["do"] + place + extra)
@@ -262,7 +281,23 @@ def in_pixels(action, gui):
     return action
 
 
-async def screen_action(call, environment, gui, deadline, execute, required=()):
+async def locate(ask, gui, target):
+    """Position of a named target in the last image, from a call that sees nothing but this image."""
+    if not gui.image:
+        raise ValueError("Look at the screen first, then name a target that is visible.")
+    response = await ask([{"role": "user", "content": [
+        {"type": "text", "text": f"Find this target on the screen: {target}"},
+        {"type": "image_url", "image_url": {"url": gui.image}}]}], [POINT], target)
+    calls = response.choices[0].message.tool_calls or [] if response.choices else []
+    text = calls[0].function.arguments if calls else ""
+    numbers = [int(n) for n in re.findall(r"\d+", text)]
+    if re.search(r'"visible"\s*:\s*"?false', text, re.I) or len(numbers) != 2 or max(numbers) > 1000:
+        raise ValueError(f"The target {target!r} was not found in the last image. Scroll, look again or describe it by "
+                         "its visible text and place.")
+    return numbers
+
+
+async def screen_action(call, environment, gui, deadline, execute, required=(), ask=None):
     actions, zoom = plan(call.function.arguments, gui)
     notes = []
     for a in actions:
@@ -270,6 +305,10 @@ async def screen_action(call, environment, gui, deadline, execute, required=()):
             if wrong := violations(a["text"], [r for r in required if r.source == "instruction"]):
                 raise ValueError("Nothing was typed. " + "; ".join(wrong))
             notes += violations(a["text"], [r for r in required if r.source != "instruction"])
+    for a in actions:
+        for name, x, y in (("target", "x", "y"), ("to_target", "to_x", "to_y")):
+            if name in a:
+                a[x], a[y] = await locate(ask, gui, a[name])
     request = {"display": gui.display, "origin": gui.origin, "actions": [in_pixels(a, gui) for a in actions],
                "zoom": [*_corner(zoom[:2], gui), *_corner(zoom[2:], gui)] if zoom else None}
     gui.actions += sum(a["do"] != "wait" for a in actions)
@@ -286,9 +325,10 @@ async def screen_action(call, environment, gui, deadline, execute, required=()):
     text = f"Did: {describe(actions)}."
     if gui.same(base64.b64decode(shot["thumb"])) and any(a["do"] != "wait" for a in actions):
         text += (" The screen looks the same as before, so this probably missed or had no effect. Do not repeat it "
-                 "unchanged. Zoom in on the target and click it there, or try another way.")
+                 "unchanged. Describe the target more exactly, zoom in on it first, or try another way.")
     if zoom:
-        text += f" The image shows only the part {zoom} of the screen, enlarged. Positions now refer to this image."
+        text += f" The image shows only the part {zoom} of the screen, enlarged. The next targets are searched in this image."
     if notes:
         text += " Check the typed text: " + "; ".join(notes) + "."
-    return text, "data:image/jpeg;base64," + shot["image"]
+    gui.image = "data:image/jpeg;base64," + shot["image"]
+    return text, gui.image

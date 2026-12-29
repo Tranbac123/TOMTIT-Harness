@@ -68,7 +68,7 @@ def test_scope_needs_a_complete_description():
 
 
 @pytest.mark.parametrize("action, reason", [
-    ({"do": "click", "x": 1001, "y": 5}, "0 to 1000"), ({"do": "click", "x": 5}, "needs y"),
+    ({"do": "click", "x": 1001, "y": 5}, "0 to 1000"), ({"do": "click", "x": 5}, "needs y"), ({"do": "click"}, "needs target"),
     ({"do": "tap", "x": 1, "y": 1}, "one of"), ({"do": "key", "key": "F12"}, "not allowed"),
     ({"do": "key", "key": "ctrl+shift+i"}, "not allowed"), ({"do": "key", "key": "ctrl+u"}, "not allowed"),
     ({"do": "key", "key": "Return; ls"}, "one key"), ({"do": "type", "text": "javascript:alert(1)"}, "not allowed"),
@@ -214,3 +214,29 @@ def test_a_changed_screen_is_noticed_but_a_text_cursor_is_not():
     assert not gui.same(blank) and gui.same(blank)
     assert gui.same(bytes([0, 0]) + blank[2:])  # two cells, as a blinking cursor
     assert not gui.same(bytes(40) + blank[40:])
+
+
+def test_named_targets_are_found_on_the_last_image(tmp_path):
+    env, gui, asked = Desk(tmp_path), gui_scope(LOCAL), []
+    def answer(arguments):
+        async def ask(messages, tools, target):
+            asked.append((messages[0]["content"][1]["image_url"]["url"], target))
+            tool = SimpleNamespace(function=SimpleNamespace(arguments=arguments))
+            return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(tool_calls=[tool]))])
+        return ask
+    def screen(reply, **args):
+        return asyncio.run(screen_action(call("screen", note="n", **args), env, gui, time.monotonic() + 25, execute,
+                                         ask=answer(reply)))
+    click = [{"do": "click", "target": "button Save"}]
+    with pytest.raises(ValueError, match="Look at the screen first"):
+        screen("{}", actions=click)
+    text, image = screen("{}", actions=[])
+    for reply in ('{"visible": true, "x": 250, "y": 500}', '{"visible": true, "x": "250, 500"}'):  # both forms occur
+        assert "'button Save' at 250,500" in screen(reply, actions=click)[0]
+        assert env.log[-2:] == [":99 mousemove 320 400", ":99 click 1"]
+    assert asked[0] == (image, "button Save")
+    done = len(env.log)
+    for reply in ('{"visible": false, "x": 1, "y": 1}', "", '{"x": 5}'):
+        with pytest.raises(ValueError, match="was not found"):
+            screen(reply, actions=click)
+    assert len(env.log) == done  # nothing was clicked

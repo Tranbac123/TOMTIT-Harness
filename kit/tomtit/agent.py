@@ -289,6 +289,21 @@ class TomtitAgent(BaseAgent):
     async def _loop(self, state, model, environment, context, key):
         failures, auditing = 0, False
         gui = state.contract.gui
+
+        async def ask(messages, tools, target):
+            """A side question about the last image. It is counted and recorded with the current step."""
+            response = await model.complete(messages, tools, True, state.deadline)
+            usage, calls = response.usage, response.choices[0].message.tool_calls if response.choices else None
+            if usage:
+                context.n_input_tokens = (context.n_input_tokens or 0) + usage.prompt_tokens
+                context.n_output_tokens = (context.n_output_tokens or 0) + usage.completion_tokens
+            state.steps[-1]["extra"].setdefault("located", []).append({
+                "target": target.replace(key, "[redacted]"), "response_id": response.id,
+                "answer": (calls[0].function.arguments if calls else "").replace(key, "[redacted]")[:200],
+                "prompt_tokens": usage.prompt_tokens if usage else None,
+                "completion_tokens": usage.completion_tokens if usage else None})
+            return response
+
         for _ in range(MAX_SCREEN_STEPS if gui else MAX_STEPS):
             if state.deadline - time.monotonic() < 20:
                 state.status = "deadline"
@@ -371,7 +386,7 @@ class TomtitAgent(BaseAgent):
                                 state.requirements += [r for r in requirements(text, path) if r not in state.requirements]
                         elif call.function.name == "screen" and gui:
                             text, image = await screen_action(call, environment, gui, state.deadline, execute,
-                                                              state.requirements)
+                                                              state.requirements, ask)
                             ok = image is not None
                         elif call.function.name == "finish" and gui:
                             text, ok = state.finish(call.function.arguments)
