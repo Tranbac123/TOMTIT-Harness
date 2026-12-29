@@ -1,0 +1,715 @@
+"""Task-scoped tools. Only environment.exec runs commands, inside the task."""
+
+import ast
+import asyncio
+import base64
+import json
+import re
+import shlex
+import time
+from dataclasses import dataclass, field, replace
+from pathlib import Path, PurePosixPath
+from urllib.parse import urlsplit
+
+
+TOOLS = [{"type": "function", "function": {
+    "name": "run_shell",
+    "description": "Run one Python command in the task. Provide Python source directly "
+                   "or use a python3 heredoc. Each call is fresh.",
+    "parameters": {"type": "object", "properties": {
+        "command": {"type": "string"},
+        "save_as": {"type": "string", "description": "Remember this successful Python block under a short name."},
+        "use": {"type": "array", "items": {"type": "string"},
+                "description": "Run previously saved blocks in order before this command."}},
+                   "required": ["command"], "additionalProperties": False},
+}}]
+
+VIEW = {"type": "function", "function": {
+    "name": "view_image",
+    "description": "Inspect an input image or one PDF page visually. Use the absolute path from the inventory.",
+    "parameters": {"type": "object", "properties": {
+        "path": {"type": "string"}, "page": {"type": "integer", "minimum": 1}},
+        "required": ["path"], "additionalProperties": False},
+}}
+FILES = "/tmp/tomtit-files/"  # attachments downloaded from the task site
+WHEELS = Path(__file__).parent / "wheels"
+TEXTS = (".pdf", ".txt", ".csv", ".xml")
+IMAGES = (".png", ".jpg", ".jpeg", ".webp")
+READ_PDF = {"type": "function", "function": {
+    "name": "read_pdf",
+    "description": "Read a PDF, TXT, CSV or XML in the input inventory, or an attachment via its observed URL.",
+    "parameters": {"type": "object", "properties": {
+        "path": {"type": "string"}, "offset": {"type": "integer", "minimum": 0}},
+        "required": ["path"], "additionalProperties": False},
+}}
+
+WEB_READ = {"type": "function", "function": {
+    "name": "web_read",
+    "description": "Read one or more listed local HTML pages with the task session. Follow visible links only. "
+                   "Attachments are saved in the task and their path is reported.",
+    "parameters": {"type": "object", "properties": {
+        "urls": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 8},
+        "offset": {"type": "integer", "minimum": 0},
+        "follow": {"type": "string", "description": "Additionally read up to 24 unvisited links from these pages whose path starts with this prefix."}},
+        "required": ["urls"], "additionalProperties": False},
+}}
+WEB_SUBMIT = {"type": "function", "function": {
+    "name": "web_submit",
+    "description": "Submit one observed POST form once. Supply visible field names and string values. "
+                   "The tool preserves hidden fields. Check the resulting page before proceeding.",
+    "parameters": {"type": "object", "properties": {
+        "form": {"type": "integer"}, "fields": {"type": "object", "additionalProperties": {"type": "string"}}},
+        "required": ["form", "fields"], "additionalProperties": False},
+}}
+
+
+@dataclass
+class Web:
+    start: str
+    writable: bool
+    links: set = field(default_factory=set)
+    visited: set = field(default_factory=set)
+    forms: list = field(default_factory=list)
+    submitted: set = field(default_factory=set)
+    files: dict = field(default_factory=dict)
+
+    def __post_init__(self):
+        self.links.add(self.start)
+
+
+def web_scope(instruction):
+    if re.search(r"\.gui_token|DISPLAY\s*=|xdotool|chromium|màn hình|desktop|\bGUI\b|browser|gui\.local",
+                 instruction, re.I):
+        raise ValueError("GUI tasks require a separate driver")
+    urls = set(re.findall(r"https?://[\w./:?-]+", instruction))
+    if not urls and "/app/.session" not in instruction:
+        return None
+    if len(urls) != 1 or "/app/.session" not in instruction:
+        raise ValueError("Expected a single task URL and session")
+    start = urls.pop().rstrip(".,")
+    parts = urlsplit(start)
+    if parts.scheme != "http" or parts.netloc not in {
+        "shop.local:8080", "mail.local:8080", "erp.local:8080"
+    }:
+        raise ValueError("Unsupported web origin")
+    writable = bool(re.search(r"trả lời đúng|gửi thư|gửi đúng|hãy xử lý|cập nhật|duyệt|lập phiếu|tạo đơn",
+                              instruction, re.I))
+    if re.search(r"không tạo, sửa|chỉ đọc|chỉ tra cứu|read.only|không (?:được )?(?:sửa|thay đổi) .*trên trang",
+                 instruction, re.I):
+        writable = False
+    return Web(start, writable)
+
+
+@dataclass(frozen=True)
+class Contract:
+    inputs: tuple[str, ...]
+    outputs: tuple[str, ...]
+    web: Web | None = None
+    roots: tuple[str, ...] = ()
+
+    @property
+    def scope(self):
+        """Readable files, and folders ending in a slash."""
+        return (self.roots or self.inputs) + ((FILES,) if self.web else ())
+
+    @classmethod
+    def parse(cls, instruction):
+        web = web_scope(instruction)
+        paths = dict.fromkeys(re.findall(r"/app/[\w-]+/[\w./-]*", instruction))
+        inputs, outputs = [], []
+        for path in paths:
+            path = path.rstrip(".,")
+            parts = PurePosixPath(path).parts
+            if (len(parts) < 3 or parts[2] in {"tests", "solution", "verifier", "agent"}
+                    or any(p.startswith(".") for p in path.split("/"))):
+                continue
+            if parts[2] == "output":
+                if path.endswith((".xlsx", ".csv", ".json", ".txt")) or (path.endswith("/") and len(parts) > 3):
+                    outputs.append(path)
+            elif path.endswith("/") or PurePosixPath(path).suffix:
+                inputs.append(path)
+        if not outputs:
+            raise ValueError("No supported explicit output path")
+        return cls(tuple(inputs), tuple(outputs), web)
+
+    def tools(self):
+        tools = []
+        if self.web:
+            tools.append(WEB_READ)
+            if self.web.writable:
+                tools.append(WEB_SUBMIT)
+        tools.extend(TOOLS)
+        if self.web or any(p.lower().endswith(TEXTS) for p in self.inputs):
+            tools.append(READ_PDF)
+        if self.web or any(p.lower().endswith(IMAGES + (".pdf",)) for p in self.inputs):
+            tools.append(VIEW)
+        return tools
+
+
+_WALK = """
+from pathlib import Path
+def walk(roots):
+    found = []
+    for name in roots:
+        root = Path(name)
+        for p in sorted(root.rglob('*')) if name.endswith('/') else [root]:
+            if (p.is_file() and p.resolve() == p and not any(s.startswith('.') for s in p.parts)
+                    and not any(c in str(p) for c in '\\r\\n')):
+                found.append(str(p))
+            if len(found) >= 2000:
+                break
+    return list(dict.fromkeys(found))
+"""
+_INVENTORY = "import json, sys" + _WALK + "print(json.dumps(walk(sys.argv[1:])))"
+MODULES = ("openpyxl", "csv", "json", "datetime", "decimal", "math", "re", "collections", "pprint",
+           "codecs", "itertools", "pathlib", "shutil", "tarfile", "gzip", "zipfile", "hashlib", "io",
+           "unicodedata", "xml")
+
+
+class _DropUnused(ast.NodeTransformer):
+    """Remove imports of blocked modules that the code never refers to."""
+
+    def __init__(self, tree):
+        self.used = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name)}
+        self.changed = False
+
+    def visit_Import(self, node):
+        keep = [a for a in node.names if a.name.split(".")[0] in MODULES
+                or (a.asname or a.name.split(".")[0]) in self.used]
+        self.changed |= len(keep) != len(node.names)
+        return ast.copy_location(ast.Import(names=keep), node) if keep else None
+
+    def visit_ImportFrom(self, node):
+        if (node.level or (node.module or "").split(".")[0] in MODULES
+                or any(a.name == "*" or (a.asname or a.name) in self.used for a in node.names)):
+            return node
+        self.changed = True
+        return None
+
+
+def validate(arguments):
+    args = json.loads(arguments)
+    if not isinstance(args, dict) or set(args) - {"command", "save_as", "use"}:
+        raise ValueError("Expected command, optional save_as and use")
+    names = args.get("use", [])
+    if not isinstance(names, list) or len(names) > 6:
+        raise ValueError("Invalid block list")
+    for name in names + ([args["save_as"]] if "save_as" in args else []):
+        if not isinstance(name, str) or not re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_]{0,31}", name):
+            raise ValueError("Invalid block name")
+    if len(set(names)) != len(names):
+        raise ValueError("Duplicate block name")
+    if "command" not in args:
+        raise ValueError("Missing command")
+    cmd = args["command"]
+    if not isinstance(cmd, str) or not 1 <= len(cmd) <= 12000 or "\0" in cmd:
+        raise ValueError("Invalid command length or type")
+    block = re.fullmatch(r"python3\s*<<\s*['\"]?PY['\"]?\s*\n(.*?)\nPY", cmd.strip(), re.S)
+    if block:
+        code = block[1]
+    elif cmd.strip().startswith("python3"):
+        parts = shlex.split(cmd)
+        if len(parts) != 3 or parts[:2] != ["python3", "-c"]:
+            raise ValueError("Use a single python3 heredoc or python3 -c command")
+        code = parts[2]
+    else:
+        code = cmd.strip()
+    tree = ast.parse(code)
+    cleaner = _DropUnused(tree)
+    tree = cleaner.visit(tree)
+    if not tree.body:
+        raise ValueError("Empty Python block")
+    if all(isinstance(node, ast.Expr) and not isinstance(node.value, ast.Call) for node in tree.body):
+        raise ValueError("Expected executable Python statements")
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            modules = [n.name for n in node.names] if isinstance(node, ast.Import) else [node.module]
+            if getattr(node, "level", 0) or any(not m or m.split(".")[0] not in MODULES for m in modules):
+                raise ValueError("Unsupported import")
+        if isinstance(node, ast.Name) and node.id in {
+            "eval", "exec", "compile", "getattr", "setattr", "globals", "locals", "vars", "breakpoint",
+        }:
+            raise ValueError("Dynamic execution disabled")
+        if isinstance(node, (ast.Attribute, ast.Name, ast.alias)):
+            name = getattr(node, "attr", getattr(node, "id", getattr(node, "name", "")))
+            if (name.startswith("_") and name != "_") or name in {
+                "os", "sys", "subprocess", "socket", "ctypes", "importlib", "builtins"}:
+                raise ValueError("Private or system access disabled")
+    if cleaner.changed:
+        code = ast.unparse(ast.fix_missing_locations(tree))
+        ast.parse(code)
+    return code
+
+
+async def prepare(environment, contract, deadline):
+    # A named input file makes its folder readable. Annexes often sit beside it.
+    roots = []
+    for path in contract.inputs:
+        parent = str(PurePosixPath(path).parent) + "/"
+        roots.append(path if path.endswith("/") or parent == "/app/" else parent)
+    roots = tuple(dict.fromkeys(roots))
+    if roots:
+        result = await execute(environment, _INVENTORY, roots, deadline)
+        if result.return_code:
+            raise RuntimeError("Unable to enumerate task inputs")
+        contract = replace(contract, inputs=tuple(json.loads(result.stdout)), roots=roots)
+    # Only fixed packages, installed inside the task. No model-supplied pip.
+    packages = {}
+    if contract.web or any(p.endswith(".xlsx") for p in contract.inputs + contract.outputs):
+        packages["openpyxl"] = "openpyxl==3.1.5 et-xmlfile==2.0.0"
+    if contract.web or any(p.lower().endswith(".pdf") for p in contract.inputs):
+        packages["pypdfium2"] = "pypdfium2==4.30.0"
+    if VIEW in contract.tools():
+        packages["PIL"] = "pillow==11.3.0"
+    if contract.web:
+        packages["bs4"] = "beautifulsoup4==4.13.5 soupsieve==2.8 typing-extensions==4.15.0"
+    if not packages:
+        return contract
+    limit = min(60, int(deadline - time.monotonic()))
+    if limit < 1:
+        raise TimeoutError("Dependency deadline reached")
+    probe = ("python3 -I -B -c 'import sys; sys.path.insert(0, \"/tmp/tomtit-deps\"); "
+             f"import {', '.join(packages)}' 2>/dev/null")
+    pins = " ".join(packages.values())
+    async with asyncio.timeout(limit):
+        # Bundled wheels need no network. PyPI is only a fallback for another Python version.
+        unpack = "false"
+        if hasattr(environment, "upload_dir"):
+            try:
+                await environment.upload_dir(WHEELS, "/tmp/tomtit-wheels")
+                unpack = " && ".join(
+                    f"python3 -I -m zipfile -e /tmp/tomtit-wheels/{pin.split('==')[0].replace('-', '_')}-*.whl "
+                    "/tmp/tomtit-deps" for pin in pins.split())
+            except (OSError, RuntimeError):
+                pass
+        result = await environment.exec(
+            command=f"{probe} || {{ {unpack} && {probe}; }} || "
+                    "python3 -I -m pip --isolated install -q --no-input --no-cache-dir "
+                    "--disable-pip-version-check --retries 1 --timeout 10 --only-binary=:all: "
+                    "--index-url https://pypi.org/simple --target /tmp/tomtit-deps " + pins,
+            cwd="/app", timeout_sec=limit,
+        )
+    if result.return_code:
+        error = (result.stderr or "").lower()
+        reason = next((s for s in ("no module named pip", "certificate", "timed out",
+                                  "network", "no matching distribution") if s in error), "pip error")
+        raise RuntimeError(f"Task dependency unavailable ({reason})")
+    return contract
+
+
+_VIEW = """
+import base64, io, sys
+from pathlib import Path
+from PIL import Image, ImageOps
+path = Path(sys.argv[1])
+if not path.is_file() or path.resolve() != path or path.stat().st_size > 24_000_000:
+    sys.exit('Invalid input')
+if path.suffix.lower() == '.pdf':
+    import pypdfium2 as pdf
+    page = pdf.PdfDocument(path.read_bytes())[int(sys.argv[2])-1]
+    image = page.render(scale=min(2, 1800/max(page.get_size()))).to_pil()
+else:
+    image = ImageOps.exif_transpose(Image.open(path))
+image.thumbnail((1800,1800))
+buf = io.BytesIO()
+image.convert('RGB').save(buf, 'JPEG', quality=90)
+print(base64.b64encode(buf.getvalue()).decode('ascii'))
+"""
+
+
+def readable(contract):
+    return contract.inputs + (tuple(contract.web.files.values()) if contract.web else ())
+
+
+async def view_image(call, environment, contract, deadline):
+    args = json.loads(call.function.arguments)
+    if not isinstance(args, dict) or set(args) - {"path", "page"}:
+        raise ValueError("Expected path and optional page")
+    path, page = args.get("path"), args.get("page", 1)
+    if contract.web and path in contract.web.files:
+        path = contract.web.files[path]
+    if (path not in readable(contract) or not path.lower().endswith(IMAGES + (".pdf",))
+            or type(page) is not int or page < 1 or (page != 1 and not path.lower().endswith(".pdf"))):
+        raise ValueError("Use an image or PDF from the input inventory")
+    result = await execute(environment, _VIEW, [path, str(page)], deadline)
+    data = (result.stdout or "").strip()
+    if result.return_code or not data or len(data) > 4_000_000:
+        raise ValueError("Image unavailable or page out of bounds")
+    jpeg = base64.b64decode(data, validate=True)
+    if not (jpeg.startswith(b"\xff\xd8") and jpeg.endswith(b"\xff\xd9")):
+        raise ValueError("Incomplete image")
+    return f"Image {path} page {page}", "data:image/jpeg;base64," + data
+
+
+async def read_pdf(call, environment, contract, deadline):
+    args = json.loads(call.function.arguments)
+    if not isinstance(args, dict) or set(args) - {"path", "offset"}:
+        raise ValueError("Expected path and optional offset")
+    path, offset = args.get("path"), args.get("offset", 0)
+    if not isinstance(path, str) or type(offset) is not int or offset < 0:
+        raise ValueError("Use a document from the input inventory")
+    if contract.web and path in contract.web.links:
+        return await web_action(call, environment, contract.web, deadline)
+    if not path.lower().endswith(TEXTS):
+        raise ValueError("Use a document from the input inventory")
+    if path not in readable(contract):
+        return "Not an input file. Use an exact path from input_files or a full observed attachment URL.", False
+    code = ("print(pdf_text(" + repr(path) + "))" if path.lower().endswith(".pdf")
+            else "print(open(" + repr(path) + ", encoding='utf-8-sig').read(50000))")
+    result = await execute(environment, _WRAPPER, [
+        "\n".join(contract.scope), "", code
+    ], deadline)
+    if result.return_code:
+        return "Text unavailable. Use view_image for PDF pages or inspect raw bytes for legacy text.", False
+    text = (result.stdout or "").strip()
+    if not text:
+        return "No text layer. Use view_image on each relevant page.", True
+    chunk = text[offset:offset + 6000]
+    if len(text) > offset + 6000:
+        chunk += f"\n[More text at offset={offset + 6000}]"
+    return chunk, True
+
+
+# The session, hidden fields and response headers stay inside the task.
+_WEB = """
+import hashlib, json, re, sys, urllib.parse as url, urllib.request as http
+from bs4 import BeautifulSoup
+from pathlib import Path
+request = json.loads(sys.argv[1])
+origin = url.urlsplit(request['urls'][0])
+cookie = Path('/app/.session').read_text().strip()
+if not cookie.startswith('session=') or any(v in cookie for v in '\\r\\n'):
+    sys.exit('Invalid session')
+def allowed(address):
+    target = url.urlsplit(address)
+    return target.scheme == origin.scheme and target.netloc == origin.netloc
+class Redirect(http.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not allowed(newurl) or code not in (301, 302, 303):
+            return None
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+opener = http.build_opener(http.ProxyHandler({}), Redirect)
+def fetch(address, data=None):
+    if not allowed(address):
+        raise ValueError('Outside task origin')
+    req = http.Request(address, data=data, headers={'Cookie': cookie})
+    with opener.open(req, timeout=8) as response:
+        body = response.read(10000001)
+        kind = response.headers.get_content_type()
+        if len(body) > (2000000 if kind == 'text/html' else 10000000):
+            raise ValueError('Page too large')
+        if kind != 'text/html':
+            return response.geturl(), attachment(response, kind, body)
+        return response.geturl(), BeautifulSoup(body, 'html.parser')
+def attachment(response, kind, body):
+    name = response.headers.get_filename() or url.unquote(url.urlsplit(response.geturl()).path).split('/')[-1]
+    name = re.sub(r'[^\\w.-]', '_', name).lstrip('.') or 'attachment'
+    folder = Path('/tmp/tomtit-files/')
+    folder.mkdir(exist_ok=True)
+    path = folder / name
+    if path.exists() and path.read_bytes() != body:
+        path = folder / (hashlib.sha256(body).hexdigest()[:8] + '_' + name)
+    path.write_bytes(body)
+    text = ''
+    if body.startswith(b'%PDF-'):
+        import pypdfium2 as pdf
+        doc = pdf.PdfDocument(body)
+        text = '\\n'.join(page.get_textpage().get_text_bounded() for page in doc)
+        doc.close()
+    elif kind.startswith('text/') or kind.endswith(('xml', 'json')):
+        text = body.decode('utf-8-sig', 'replace')
+    return {'file': str(path), 'text': text or 'No text. Use view_image for images and scans, or run_shell.'}
+def fields(form):
+    return [e for e in form.select('[name]') if e.name in ('textarea','select','input','button')
+            and not e.has_attr('disabled') and e.get('type','').lower() not in ('hidden','password','file')]
+def describe(address, page):
+    if isinstance(page, dict):
+        return {'url':address, 'links':[], 'forms':[], 'tables':[], **page}
+    tables = [[[' '.join(cell.stripped_strings) for cell in row.select('th,td')]
+               for row in table.select('tr')] for table in page.select('table')]
+    for tag in page.select('script,style,template,[hidden],input[type=hidden]'):
+        if tag.name != 'input':
+            tag.decompose()
+    links = []
+    for tag in page.select('a[href]'):
+        link = url.urldefrag(url.urljoin(address, tag['href']))[0]
+        if allowed(link) and link != address:
+            links.append(link)
+            tag.append(' [' + link + ']')
+    forms = []
+    for idx, form in enumerate(page.select('form')):
+        if form.get('method','').lower() != 'post':
+            continue
+        action = url.urljoin(address, form.get('action',''))
+        if not allowed(action):
+            continue
+        controls = {}
+        for e in fields(form):
+            values = [o.get('value',o.text) for o in e.select('option')]
+            controls[e['name']] = values or e.get('value',e.get('placeholder',''))
+        forms.append([address, idx, action, controls])
+    for tag in page.select('tr,li,p,br,h1,h2,h3,div'):
+        tag.append('\\n')
+    text = '\\n'.join(' '.join(row.split()) for row in page.get_text(' ').splitlines() if row.strip())
+    return {'url':address, 'links':list(dict.fromkeys(links)), 'forms':forms, 'text':text, 'tables':tables}
+def submit():
+    address, idx, action, controls = request['form']
+    actual, page = fetch(address)
+    form = page.select('form')[idx]
+    if actual != address or form.get('method','').lower() != 'post' or url.urljoin(actual,form.get('action','')) != action:
+        raise ValueError('Form changed')
+    visible = {e['name'] for e in fields(form)}
+    supplied = request['fields']
+    if not set(supplied) <= visible or not set(supplied) <= set(controls):
+        raise ValueError('Invalid fields')
+    data = [(e['name'],e.get('value','')) for e in form.select('input[type=hidden][name]')]
+    data.extend(supplied.items())
+    return describe(*fetch(action, url.urlencode(data).encode()))
+try:
+    pages = [submit()] if 'form' in request else [describe(*fetch(a)) for a in request['urls']]
+    prefix = request.get('follow')
+    if prefix:
+        visited = set(request['visited']) | set(request['urls'])
+        links = dict.fromkeys(link for page in pages for link in page['links']
+                              if url.urlsplit(link).path.startswith(prefix) and link not in visited)
+        for link in list(links)[:24]:
+            pages.append(describe(*fetch(link)))
+    output = json.dumps(pages, ensure_ascii=False)
+    if cookie in output or cookie.partition('=')[2] in output:
+        sys.exit('Session redacted')
+    cache = Path('/tmp/tomtit-pages.json')
+    data = json.loads(cache.read_text()) if cache.exists() else {}
+    for page in pages:
+        data[page['url']] = {k:page[k] for k in ('text','links','tables','file') if k in page}
+        page.pop('tables')
+    cache.write_text(json.dumps(data,ensure_ascii=False))
+    print(json.dumps(pages,ensure_ascii=False))
+except Exception:
+    sys.exit('Web request failed')
+"""
+
+
+async def web_action(call, environment, web, deadline):
+    args = json.loads(call.function.arguments)
+    if not web or not isinstance(args, dict):
+        raise ValueError("Web unavailable")
+    if call.function.name == "read_pdf":
+        args = {"urls": [args["path"]], "offset": args.get("offset", 0)}
+    posting = call.function.name == "web_submit"
+    if posting:
+        idx, fields = args.get("form"), args.get("fields")
+        if (not web.writable or set(args) != {"form", "fields"} or type(idx) is not int
+                or not 1 <= idx <= len(web.forms) or not isinstance(fields, dict)
+                or not all(isinstance(v, str) for v in fields.values())):
+            raise ValueError("Invalid form submission")
+        form = web.forms[idx - 1]
+        if not set(fields) <= set(form[3]) or len(json.dumps(fields)) > 8000:
+            raise ValueError("Unexpected form fields")
+        signature = json.dumps([form[:3], fields], sort_keys=True)
+        if signature in web.submitted:
+            raise ValueError("Duplicate submission")
+        web.submitted.add(signature)
+        request = {"urls": [form[0]], "form": form, "fields": fields}
+    else:
+        urls = args.get("urls")
+        if (set(args) - {"urls", "offset", "follow"} or not isinstance(urls, list)
+                or not 1 <= len(urls) <= 8 or not all(isinstance(u, str) and u in web.links for u in urls)):
+            raise ValueError("Use a listed link")
+        request = {"urls": urls}
+        if "follow" in args:
+            prefix = args["follow"]
+            if isinstance(prefix, str) and len(prefix) >= 2 and prefix[0] == prefix[-1] and prefix[0] in "\"'":
+                prefix = prefix[1:-1]
+            if isinstance(prefix, str) and prefix.startswith("http://"):
+                parts = urlsplit(prefix)
+                if parts.netloc != urlsplit(web.start).netloc or parts.query or parts.fragment:
+                    raise ValueError("Follow only links on the task origin")
+                prefix = parts.path
+            if not isinstance(prefix, str) or not re.fullmatch(r"/[\w./-]{2,150}", prefix):
+                raise ValueError("Expected a path prefix")
+            request.update(follow=prefix, visited=sorted(web.visited))
+    offset = args.get("offset", 0)
+    if type(offset) is not int or offset < 0:
+        raise ValueError("Invalid offset")
+    result = await execute(environment, _WEB, [json.dumps(request)], deadline)
+    if result.return_code:
+        return ("POST outcome unknown. Re-read the page before any further action." if posting
+                else "Web read failed. Try a single observed page."), False
+    pages = json.loads(result.stdout)
+    summary = []
+    for page in pages:
+        web.visited.add(page["url"])
+        web.links.update(page["links"])
+        text = page["text"]
+        if page.get("file"):
+            web.files[page["url"]] = page["file"]
+            text = f"Saved as {page['file']}\n" + text
+        if len(pages) > 1:
+            text = text[:550]
+        elif not offset and len(text) > 4000:
+            text = (text[:1800] + "\n[Full page and tables cached. Inspect them using "
+                    "web_pages in run_shell. Use follow for visible detail links.]\n" + text[-500:])
+        summary.append(page["url"] + "\n" + text)
+        if web.writable:
+            for form in page["forms"]:
+                if form not in web.forms:
+                    web.forms.append(form)
+                summary.append(f"POST form {web.forms.index(form)+1} {form[2]} {form[3]}")
+    text = "\n".join(summary)
+    chunk = text[offset:offset+8000]
+    if len(text) > offset+8000:
+        chunk += f"\n[Truncated. Read with offset={offset+8000}]"
+    return f"Cached {len(web.visited)} pages in web_pages.\n" + chunk, True
+
+
+# Run inside the official container only. Limit accidental reads/writes even for
+# dynamically assembled paths. openpyxl needs private scratch space to save.
+_WRAPPER = "import os, sys, tempfile, json, shutil" + _WALK + """
+scope, outputs = sys.argv[1].splitlines(), sys.argv[2].splitlines()
+inputs = walk(scope)
+web_pages = {}
+if len(sys.argv) > 4 and os.path.isfile('/tmp/tomtit-pages.json'):
+    with open('/tmp/tomtit-pages.json') as f:
+        web_pages = json.load(f)
+if any(p.endswith('.xlsx') for p in inputs + outputs):
+    import openpyxl
+if any(p.lower().endswith('.pdf') for p in inputs):
+    import pypdfium2 as pdf
+shutil._use_fd_functions = False  # keep full paths visible to the guard
+def split(paths):
+    return ({os.path.realpath(p) for p in paths if not p.endswith('/')},
+            tuple(os.path.realpath(p) + '/' for p in paths if p.endswith('/')))
+in_files, in_dirs = split(scope)
+out_files, out_dirs = split(outputs)
+parents = {os.path.dirname(p.rstrip('/')) for p in (*out_files, *out_dirs)}
+def pdf_text(path):
+    if path not in inputs or not path.lower().endswith('.pdf'):
+        raise ValueError('Expected a listed PDF')
+    with open(path, 'rb') as f:
+        doc = pdf.PdfDocument(f.read())
+    try:
+        return '\\n'.join(page.get_textpage().get_text_bounded() for page in doc)
+    finally:
+        doc.close()
+scratch = os.path.realpath(tempfile.mkdtemp())
+tempfile.tempdir = scratch
+libraries = tuple(os.path.realpath(p) + '/' for p in sys.path if p)
+def writable(path):
+    return (path == scratch or path.startswith((scratch + '/', *out_dirs)) or path in out_files
+            or path + '/' in out_dirs)
+def guard(event, args):
+    if event == 'ctypes.create_string_buffer':  # PDFium text decoding
+        return
+    if event == 'open':
+        path, _, flags = args
+        if isinstance(path, int):
+            return
+        path = os.path.realpath(os.fsdecode(path))
+        writing = flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND)
+        if writable(path):
+            return
+        if not writing and (path in in_files or path.startswith((*in_dirs, *libraries))
+                            and not os.path.basename(path).startswith('.')):
+            return
+        raise PermissionError('Path outside task contract')
+    if event in ('os.listdir', 'os.scandir'):
+        path = os.path.realpath(os.fsdecode(args[0] or '.'))
+        if (writable(path) or path in parents or path == os.path.realpath('/app')
+                or (path + '/').startswith((*in_dirs, *libraries))):
+            return
+        raise PermissionError('Folder outside task contract')
+    if event in ('os.remove', 'os.rmdir', 'os.mkdir', 'os.rename', 'os.chmod', 'os.chown', 'os.utime',
+                 'os.truncate'):
+        paths = [os.path.realpath(os.fsdecode(p)) for p in args[:2 if event == 'os.rename' else 1]]
+        if all(writable(p) or (event == 'os.mkdir' and p in parents) for p in paths):
+            return
+        raise PermissionError('Path outside task contract')
+    if event.startswith(('subprocess.', 'socket.', 'ctypes.')) or event in (
+        'os.system','os.exec','os.spawn','os.link','os.symlink','os.chdir','os.fork','os.posix_spawn'):
+        raise PermissionError('Operation outside task contract')
+sys.addaudithook(guard)
+exec(sys.argv[3], {'pdf_text': pdf_text, 'input_files': tuple(inputs), 'web_pages': web_pages})
+"""
+
+_CHECK = """
+import json, csv, os, sys
+def check(path):
+    if path.endswith('/'):
+        if os.path.islink(path.rstrip('/')) or not os.path.isdir(path):
+            return 'missing'
+        return '' if any(files for _, _, files in os.walk(path)) else 'empty folder'
+    if os.path.islink(path) or not os.path.isfile(path):
+        return 'missing'
+    if not os.path.getsize(path):
+        return 'empty'
+    if path.endswith('.xlsx'):
+        import openpyxl
+        wb = openpyxl.load_workbook(path, read_only=True)
+        found = any(v is not None for s in wb for row in s.values for v in row)
+        wb.close()
+        return '' if found else 'no data'
+    with open(path, encoding='utf-8-sig', newline='') as f:
+        if path.endswith('.json'):
+            json.load(f)
+        elif path.endswith('.csv'):
+            return '' if any(csv.reader(f, strict=True)) else 'empty'
+        elif not f.read().strip():
+            return 'empty'
+    return ''
+report = {}
+for path in sys.argv[1:]:
+    try:
+        report[path] = check(path)
+    except Exception:
+        report[path] = 'unreadable'
+print(json.dumps(report))
+"""
+
+
+async def execute(environment, script, args, deadline):
+    limit = min(30, int(deadline - time.monotonic()))
+    if limit < 1:
+        raise TimeoutError("Task deadline reached")
+    script = "import sys\nsys.path.insert(0, '/tmp/tomtit-deps')\n" + script
+    command = shlex.join(["python3", "-I", "-B", "-c", script, *args])
+    async with asyncio.timeout(limit):
+        return await environment.exec(command=command, cwd="/app", timeout_sec=limit)
+
+
+async def dispatch(call, environment, contract, deadline, blocks=None):
+    if call.function.name != "run_shell":
+        raise ValueError("Unsupported tool")
+    code = validate(call.function.arguments)
+    options = json.loads(call.function.arguments)
+    blocks = {} if blocks is None else blocks
+    names = options.get("use", [])
+    if any(name not in blocks for name in names):
+        raise ValueError("Unknown block")
+    if names:
+        code = "\n".join([*(blocks[name] for name in names), code])
+        if len(code) > 36000:
+            raise ValueError("Combined script too long")
+    args = ["\n".join(contract.scope), "\n".join(contract.outputs), code]
+    if contract.web:
+        args.append("web")
+    result = await execute(environment, _WRAPPER, args, deadline)
+    output = (result.stdout or "") + (result.stderr or "")
+    if len(output) > 5000:
+        output = output[:3000] + "\n[truncated]\n" + output[-1900:]
+    if result.return_code == 0 and "save_as" in options:
+        name = options["save_as"]
+        blocks[name] = validate(call.function.arguments)
+        output += f"\nSaved block {name}. Available: {', '.join(blocks)}"
+    return f"exit={result.return_code}\n{output}", result.return_code == 0
+
+
+async def inspect_outputs(environment, contract, deadline):
+    """Problem per required output. An empty string means present and readable."""
+    result = await execute(environment, _CHECK, contract.outputs, deadline)
+    if result.return_code:
+        return dict.fromkeys(contract.outputs, "unknown")
+    return json.loads(result.stdout)
+
+
+async def verify(environment, contract, deadline):
+    return not any((await inspect_outputs(environment, contract, deadline)).values())
