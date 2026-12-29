@@ -136,6 +136,9 @@ def plan(arguments, gui):
             if x in names and item.get(name) is not None:
                 if not isinstance(item[name], str) or not 1 <= len(item[name].strip()) <= 300:
                     raise ValueError(f"{name} needs a description of 1 to 300 characters.")
+                if actions and actions[-1]["do"] != "type":  # it would be searched on an outdated image
+                    raise ValueError("Nothing was done. The screen can change after a click, key or scroll. Do that "
+                                     "first, look at the new image, then name the next target.")
                 action[name] = item[name].strip()
                 names = [n for n in names if n not in (x, y)]
             elif x in names and do != "scroll" and item.get(x) is None:

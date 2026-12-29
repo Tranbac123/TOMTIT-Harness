@@ -240,3 +240,13 @@ def test_named_targets_are_found_on_the_last_image(tmp_path):
         with pytest.raises(ValueError, match="was not found"):
             screen(reply, actions=click)
     assert len(env.log) == done  # nothing was clicked
+
+
+def test_a_target_is_not_searched_on_an_outdated_image():
+    def steps(*actions):
+        return plan(json.dumps({"note": "", "actions": list(actions)}), gui_scope(LOCAL))[0]
+    field, text = {"do": "click", "target": "name field"}, {"do": "type", "text": "An"}
+    assert len(steps(field, text, {"do": "click", "target": "city field"}, text)) == 4  # filling in a form
+    for first in (field, {"do": "scroll", "amount": 3}, {"do": "key", "key": "Return"}):
+        with pytest.raises(ValueError, match="Nothing was done"):
+            steps(first, {"do": "click", "target": "option TC"})
