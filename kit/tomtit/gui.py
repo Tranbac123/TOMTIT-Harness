@@ -1,0 +1,254 @@
+"""Screen-only access to GUI tasks: screenshots, mouse and keyboard, nothing else.
+
+Two drivers share one tool. The local driver uses the X display inside the task container. The remote
+driver uses the screenshot and action addresses given in the instruction.
+"""
+
+import json
+import re
+from dataclasses import dataclass
+
+from .constraints import violations
+
+LIMITS = {"text": 1000, "actions": 10, "seconds": 5, "amount": 20}
+# Shortcuts and addresses that would leave the screen-only rules: developer tools, page source, local files.
+BLOCKED_KEYS = re.compile(r"(f12|(ctrl|control)\+(shift\+[ijck]|u)|alt\+f4|(ctrl|control)\+alt\+.*)", re.I)
+BLOCKED_TEXT = re.compile(r"\s*(javascript|view-source|devtools|chrome|file|data|about):(?=\S)", re.I)
+KEY_NAMES = {"enter": "Return", "esc": "Escape", "del": "Delete", "pageup": "Prior", "pagedown": "Next",
+             "backspace": "BackSpace", "space": "space", "tab": "Tab", "home": "Home", "end": "End",
+             "up": "Up", "down": "Down", "left": "Left", "right": "Right", "control": "ctrl"}
+
+SCREEN = {"type": "function", "function": {
+    "name": "screen",
+    "description": "Use the task's screen. Performs the actions in order and returns a new screenshot. "
+                   "Pass an empty actions list to only look. Coordinates are pixels of the full screen.",
+    "parameters": {"type": "object", "properties": {
+        "note": {"type": "string", "description": "Facts just read from the screen that are needed later (codes, amounts, "
+                                                  "dates, decisions), then the purpose of this step. Old screenshots are "
+                                                  "removed, notes stay."},
+        "actions": {"type": "array", "maxItems": LIMITS["actions"], "items": {"type": "object", "properties": {
+            "do": {"type": "string", "enum": ["click", "double_click", "drag", "type", "key", "scroll", "wait"]},
+            "x": {"type": "integer"}, "y": {"type": "integer"},
+            "to_x": {"type": "integer", "description": "drag only"}, "to_y": {"type": "integer", "description": "drag only"},
+            "text": {"type": "string", "description": "type only"},
+            "key": {"type": "string", "description": "key only, such as Return, Tab, Escape, Next or ctrl+a"},
+            "amount": {"type": "integer", "description": "scroll only: wheel steps, positive is down"},
+            "seconds": {"type": "number", "description": "wait only"}}, "required": ["do"]}},
+        "zoom": {"type": "array", "items": {"type": "integer"}, "minItems": 4, "maxItems": 4,
+                 "description": "Optional [left, top, right, bottom] of the screen to return enlarged, to read small text."}},
+        "required": ["note", "actions"], "additionalProperties": False},
+}}
+FINISH = {"type": "function", "function": {
+    "name": "finish",
+    "description": "End the task. Call it only when the screen shows that every requested item was handled and saved.",
+    "parameters": {"type": "object", "properties": {
+        "evidence": {"type": "string", "description": "What the screen shows for each requested item."},
+        "unresolved": {"type": "array", "items": {"type": "string"},
+                       "description": "Requested items that are not done or not confirmed on the screen. Empty if none."}},
+        "required": ["evidence", "unresolved"], "additionalProperties": False},
+}}
+
+GUIDE = """
+This task is done on a screen. Use only the screen tool for the application: look, click, type, and check the
+new screenshot after every step. Never look for its files, addresses or data any other way.
+Coordinates are pixels of the full screen, also after a zoom. Zoom into small text and stamps before deciding.
+Scroll or page through every list and document until you have seen its end. Before an action that cannot be
+undone, check on the screen that the right record is open and that the rule applies to it, and do that action
+alone in its step. If a step had no visible effect, look again before repeating it.
+Record every fact you need in note. Use run_shell for arithmetic and for output files.
+Call finish when everything is saved."""
+
+CHECK = """Not finished yet. Check once more. Compare the screen with each requirement of the task: every record
+in scope handled, none outside it, reasons and values exact, answers saved. Look at the lists again and correct
+what is wrong, without repeating an action that already took effect. Then call finish again."""
+
+
+@dataclass
+class Gui:
+    display: str = ""  # X display of the local driver
+    origin: str = ""  # address of the remote driver
+    width: int = 1280
+    height: int = 800
+    actions: int = 0  # accepted mouse and keyboard actions
+
+
+def gui_scope(instruction):
+    """The driver described by the instruction, or None. An incomplete description is not guessed."""
+    size = re.search(r"\b(\d{3,4})x(\d{3,4})\b", instruction)
+    size = tuple(map(int, size.groups())) if size else ()
+    origin = re.search(r"http://gui\.local:\d+", instruction)
+    if origin and "/app/.gui_token" in instruction:
+        return Gui("", origin[0], *(size or (1280, 720)))
+    display = re.search(r"DISPLAY\s*=\s*(:\d+)", instruction)
+    if display and "xdotool" in instruction:
+        return Gui(display[1], "", *(size or (1280, 800)))
+    return None
+
+
+def _whole(value):
+    return type(value) is int or (isinstance(value, float) and value.is_integer())
+
+
+def plan(arguments, gui):
+    """Validated actions, zoom box and note."""
+    args = json.loads(arguments)
+    if not isinstance(args, dict) or set(args) - {"note", "actions", "zoom"}:
+        raise ValueError("screen takes only note, actions and zoom.")
+    raw, zoom, actions = args.get("actions", []), args.get("zoom"), []
+    if not isinstance(raw, list) or len(raw) > LIMITS["actions"]:
+        raise ValueError(f"actions must be a JSON array of at most {LIMITS['actions']} actions.")
+    needs = {"click": "x y", "double_click": "x y", "drag": "x y to_x to_y", "type": "text", "key": "key",
+             "scroll": "x y amount", "wait": "seconds"}
+    for item in raw:
+        do = item.get("do") if isinstance(item, dict) else None
+        if do not in needs:
+            raise ValueError(f"Each action needs do, one of {', '.join(needs)}.")
+        action = {"do": do}
+        for name in needs[do].split():
+            value = item.get(name)
+            if name in ("x", "to_x", "y", "to_y"):
+                if value is None and do == "scroll":
+                    value = (gui.width if name == "x" else gui.height) // 2
+                limit = gui.width if name.endswith("x") else gui.height
+                if not _whole(value) or not 0 <= value < limit:
+                    raise ValueError(f"{do} needs {name} as a whole number from 0 to {limit - 1}.")
+                value = int(value)
+            elif name == "text":
+                if not isinstance(value, str) or not 1 <= len(value) <= LIMITS["text"] or "\0" in value:
+                    raise ValueError(f"type needs text of 1 to {LIMITS['text']} characters.")
+                if BLOCKED_TEXT.match(value):
+                    raise ValueError("Internal browser addresses are not allowed. Use the application's own controls.")
+            elif name == "key":
+                if not isinstance(value, str) or not re.fullmatch(r"\w+(\+\w+){0,3}", value):
+                    raise ValueError("key needs one key or shortcut, such as Return or ctrl+a.")
+                if BLOCKED_KEYS.fullmatch(value):
+                    raise ValueError(f"{value} is not allowed. Use the application's own controls.")
+                value = "+".join(KEY_NAMES.get(k.lower(), k) for k in value.split("+"))
+            elif name == "amount":
+                if not _whole(value) or not 1 <= abs(value) <= LIMITS["amount"]:
+                    raise ValueError(f"scroll needs amount from 1 to {LIMITS['amount']}, negative for up.")
+                value = int(value)
+            elif not isinstance(value, (int, float)) or isinstance(value, bool) or not 0 < value <= LIMITS["seconds"]:
+                raise ValueError(f"wait needs seconds up to {LIMITS['seconds']}.")
+            action[name] = value
+        actions.append(action)
+    if zoom is not None:
+        if (not isinstance(zoom, list) or len(zoom) != 4 or not all(_whole(v) for v in zoom)
+                or not (0 <= zoom[0] < zoom[2] <= gui.width and 0 <= zoom[1] < zoom[3] <= gui.height)
+                or zoom[2] - zoom[0] < 40 or zoom[3] - zoom[1] < 30):
+            raise ValueError("zoom must be [left, top, right, bottom] inside the screen, at least 40x30 pixels.")
+        zoom = [int(v) for v in zoom]
+    return actions, zoom
+
+
+# Runs inside the task. The token of the remote driver is read here and never printed.
+_SCREEN = """
+import base64, io, json, os, subprocess, time, urllib.error, urllib.request as http
+from PIL import Image
+request = json.loads(sys.argv[1])
+def xdo(*args):
+    subprocess.run(['xdotool', *map(str, args)], check=True, timeout=25, stdout=subprocess.DEVNULL,
+                   stderr=subprocess.DEVNULL, env={**os.environ, 'DISPLAY': request['display']})
+def local(a):
+    do = a['do']
+    if 'x' in a:
+        xdo('mousemove', a['x'], a['y'])
+        time.sleep(0.05)
+    if do == 'click':
+        xdo('click', 1)
+    elif do == 'double_click':
+        xdo('click', '--repeat', 2, '--delay', 80, 1)
+    elif do == 'drag':
+        xdo('mousedown', 1); time.sleep(0.1)
+        xdo('mousemove', a['to_x'], a['to_y']); time.sleep(0.1)
+        xdo('mouseup', 1)
+    elif do == 'type':
+        xdo('type', '--delay', 20, '--', a['text'])
+    elif do == 'key':
+        xdo('key', '--', a['key'])
+    elif do == 'scroll':
+        xdo('click', '--repeat', abs(a['amount']), '--delay', 30, 5 if a['amount'] > 0 else 4)
+def ask(path, body=None):
+    token = open('/app/.gui_token').read().strip()
+    headers = {'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json'}
+    req = http.Request(request['origin'] + path, None if body is None else json.dumps(body).encode(), headers)
+    try:
+        with http.build_opener(http.ProxyHandler({})).open(req, timeout=20) as response:
+            return response.read(20000000)
+    except urllib.error.HTTPError as error:
+        sys.exit('Screen refused the action: ' + error.read(300).decode('utf-8', 'replace').replace(token, ''))
+def remote(a):
+    # Field names as reported by the address itself when a field is missing.
+    body = {'type': a['do'], **{k: a[k] for k in ('x', 'y', 'to_x', 'to_y', 'text') if k in a}}
+    if a['do'] == 'scroll':
+        body['dy'] = a['amount']
+    elif a['do'] == 'key':
+        body['keys'] = a['key']
+    ask('/v1/action', body)
+done = 0
+try:
+    for a in request['actions']:
+        if a['do'] == 'wait':
+            time.sleep(a['seconds'])
+        else:
+            (remote if request['origin'] else local)(a)
+            done += 1
+            time.sleep(0.15)
+    if done:
+        time.sleep(0.7)
+    if request['origin']:
+        shot = ask('/v1/screenshot')
+    else:
+        shot = subprocess.run(['import', '-window', 'root', 'png:-'], check=True, timeout=15, capture_output=True,
+                              env={**os.environ, 'DISPLAY': request['display']}).stdout
+    image = Image.open(io.BytesIO(shot)).convert('RGB')
+except SystemExit:
+    raise
+except Exception as error:
+    sys.exit(f'Screen error after {done} actions: {type(error).__name__}')
+size = image.size
+if request['zoom']:
+    image = image.crop(request['zoom'])
+    scale = min(3, 1280 / image.width, 960 / image.height)
+    image = image.resize((round(image.width * scale), round(image.height * scale)), Image.LANCZOS)
+out = io.BytesIO()
+image.save(out, 'JPEG', quality=92)
+print(json.dumps({'size': size, 'image': base64.b64encode(out.getvalue()).decode('ascii')}))
+"""
+
+
+def describe(actions):
+    words = []
+    for a in actions:
+        place = f" {a['x']},{a['y']}" if "x" in a else ""
+        extra = {"drag": lambda: f" to {a['to_x']},{a['to_y']}", "type": lambda: f" {a['text'][:60]!r}",
+                 "key": lambda: " " + a["key"], "scroll": lambda: f" by {a['amount']}",
+                 "wait": lambda: f" {a['seconds']}s"}.get(a["do"], lambda: "")()
+        words.append(a["do"] + place + extra)
+    return "; ".join(words) or "only looked"
+
+
+async def screen_action(call, environment, gui, deadline, execute, required=()):
+    actions, zoom = plan(call.function.arguments, gui)
+    notes = []
+    for a in actions:
+        if a["do"] == "type":
+            if wrong := violations(a["text"], [r for r in required if r.source == "instruction"]):
+                raise ValueError("Nothing was typed. " + "; ".join(wrong))
+            notes += violations(a["text"], [r for r in required if r.source != "instruction"])
+    request = {"display": gui.display, "origin": gui.origin, "actions": actions, "zoom": zoom}
+    gui.actions += sum(a["do"] != "wait" for a in actions)
+    try:
+        result = await execute(environment, _SCREEN, [json.dumps(request, ensure_ascii=False)], deadline)
+    except TimeoutError:
+        return "Timed out. Some actions may have taken effect. Look at the screen before repeating any.", None
+    if result.return_code:
+        reason = ((result.stderr or "") + (result.stdout or "")).strip()[-300:]
+        return f"{reason or 'Screen error.'} Look at the screen before repeating any action.", None
+    shot = json.loads(result.stdout)
+    gui.width, gui.height = shot["size"]
+    text = f"Did: {describe(actions)}. Screen {gui.width}x{gui.height}"
+    text += f", enlarged part {zoom}. Click with full-screen coordinates." if zoom else "."
+    if notes:
+        text += " Check the typed text: " + "; ".join(notes) + "."
+    return text, "data:image/jpeg;base64," + shot["image"]
