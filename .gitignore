@@ -2,20 +2,23 @@
 /api-keys.json
 .env
 .env.*
-.env.team
+*.env
 !.env.example
 *.pem
 *.key
 
 # Python generated files
 __pycache__/
-*.pyc
+*.py[cod]
 .venv/
 venv/
 .pytest_cache/
 *.egg-info/
+.mypy_cache/
+.ruff_cache/
+.coverage
 
-# IDE
+# IDE and OS
 .vscode/
 .idea/
 .DS_Store
@@ -31,5 +34,20 @@ logs/
 *.log
 
 # Generated artifacts
-kit/build/
-kit/jobs/
+/kit/build/
+/kit/jobs/
+/evidence/
+
+# Official Hackathon Kit
+/kit/tasks/
+/kit/track2/
+/kit/CHECKSUMS.json
+/kit/IMAGES.txt
+/kit/README.md
+/kit/RELEASE
+/kit/pyproject.toml
+/kit/track2.json
+/vnptai-track2-kit-public-100.zip
+
+# Official documents
+/*.pdf
