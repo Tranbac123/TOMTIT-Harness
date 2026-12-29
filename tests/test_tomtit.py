@@ -31,10 +31,10 @@ class Fixture:
         params = [a.replace("/app/", str(self.root) + "/").replace("/tmp/tomtit-deps", self.deps)
                   .replace("/tmp/tomtit-variables", str(self.root / "variables"))
                   for a in argv[1:]]
-        proc = await asyncio.create_subprocess_exec(sys.executable, *params, stdout=-1, stderr=-1)
-        out, err = await proc.communicate()
+        proc = await asyncio.create_subprocess_exec(sys.executable, *params, stdout=-1, stderr=-2)
+        out, _ = await proc.communicate()  # like the real environment, which returns errors inside stdout
         return SimpleNamespace(return_code=proc.returncode, stdout=out.decode().replace(
-            str(self.root) + "/", "/app/"), stderr=err.decode())
+            str(self.root) + "/", "/app/"), stderr=None)
 
 
 def call(name, **args):
@@ -591,3 +591,59 @@ def test_lost_variable_gets_a_hint(tmp_path):
     text, ok = asyncio.run(dispatch(call("run_shell", command="print(rows)"), Fixture(tmp_path),
                                     Contract.parse("Write /app/output/report.json"), time.monotonic() + 20))
     assert not ok and "NameError" in text and "is kept between calls" in text
+
+
+def test_attachment_named_like_a_file_is_found_by_its_observed_link(tmp_path):
+    page = ("<p>See the attached list.</p><a href='/files/busy_1.txt'>busy_1.txt</a><a href='/a/same.txt'>1</a>"
+            "<a href='/b/same.txt'>2</a><a href='http://other.local/files/out.txt'>out</a>")
+    env = Site(tmp_path, {"/list": (0, page), "/files/busy_1.txt": (0, "Busy 08:30"), "/a/same.txt": (0, "A"),
+                          "/b/same.txt": (0, "B"), "/files/hidden.txt": (0, "Secret")})
+    contract = site_contract()
+    def read(path):
+        return asyncio.run(read_pdf(call("read_pdf", path=path), env, contract, time.monotonic() + 20))
+    assert not read("/app/files/busy_1.txt")[1] and not env.requests  # no page was read yet, so nothing is known
+    asyncio.run(web_action(call("web_read", urls=[SITE + "/list"]), env, contract.web, time.monotonic() + 20))
+    for guess in ("/app/files/busy_1.txt", "/tmp/tomtit-files/busy_1.txt", "busy_1.txt"):
+        text, ok = read(guess)
+        assert ok and "Busy 08:30" in text and f"{guess} is not an input file" in text and SITE + "/files/busy_1.txt" in text
+    done = len(env.requests)
+    with pytest.raises(ValueError, match="2 attachments are named same.txt.*/a/same.txt.*/b/same.txt"):
+        read("same.txt")
+    for path in ("/app/files/hidden.txt", "out.txt", "usy_1.txt", SITE + "/files/hidden.txt", "http://other.local/files/out.txt",
+                 "http://other.local/files/busy_1.txt"):
+        text, ok = read(path)
+        assert not ok and "Not an input file" in text
+    assert len(env.requests) == done  # none of these was requested
+    with pytest.raises(ValueError, match="web_read first"):
+        asyncio.run(view_image(call("view_image", path="same.png"), env, replace_links(contract, "/x/same.png"),
+                               time.monotonic() + 20))
+
+
+def replace_links(contract, path):
+    contract.web.links.add(SITE + path)
+    return contract
+
+
+def test_rejected_failed_and_uncertain_submissions_differ(tmp_path):
+    form = "<form method='post' action='/save'><input name='ref'><button>Save</button></form>"
+    env = Site(tmp_path, {"/list": (0, form), "/save": (0, "Saved")})
+    contract = Contract.parse(f"Hãy xử lý {SITE}/list with /app/.session and write /app/output/report.json")
+    def act(name, **args):
+        return asyncio.run(web_action(call(name, **args), env, contract.web, time.monotonic() + 20))
+    act("web_read", urls=[SITE + "/list"])
+    posts = lambda: sum(u.endswith("/save") for u in env.requests)
+    with pytest.raises(ValueError, match="Not sent yet"):  # refused before sending, may be sent later
+        act("web_submit", form=1, fields={"ref": "xy@example.com"})
+    assert posts() == 0 and not contract.web.submitted
+    assert act("web_submit", form=1, fields={"ref": "xy@example.com"})[1] and posts() == 1
+    del env.pages["/save"]  # the script now fails after the request was started
+    text, ok = act("web_submit", form=1, fields={"ref": "plain"})
+    assert not ok and "outcome unknown" in text
+    with pytest.raises(ValueError, match="already sent"):  # never repeated blindly
+        act("web_submit", form=1, fields={"ref": "plain"})
+    text, ok = act("web_read", urls=[SITE + "/list"])
+    assert ok
+    env.pages["/list"] = (0, form)
+    contract.web.links.add(SITE + "/gone")
+    text, ok = act("web_read", urls=[SITE + "/gone"])  # a failed read is neither
+    assert not ok and "outcome unknown" not in text and "already sent" not in text

@@ -12,13 +12,17 @@ from harbor.environments.base import BaseEnvironment
 from harbor.models.agent.context import AgentContext
 from harbor.models.trajectories.trajectory import Trajectory
 
-from .model import Model, size
+from .constraints import date_notes, requirements
+from .gui import CHECK, GUIDE, screen_action
+from .model import MODEL, REASONING, TEMPERATURE, Model, size
 from .tools import (
-    MAX_PAGES, MODULES, Contract, dispatch, inspect_outputs, prepare, read_pdf, view_image, web_action,
+    MODULES, Contract, dispatch, execute, inspect_outputs, json_outputs, prepare, read_pdf, view_image,
+    web_action,
 )
 
 BUDGET = 565  # seconds. The runner stops the agent at 600.
 MAX_STEPS = 40
+MAX_SCREEN_STEPS = 90  # single clicks are quick, the time budget is the real limit
 MAX_FAILURES = 6
 COMPACT_ABOVE, COMPACT_TO = 48000, 32000  # characters of history
 
@@ -43,6 +47,9 @@ requirement of the task and each rule you read: keys, types, formats, counts, ex
 totals. For changes made on the site, reread the affected pages. Correct anything wrong. Do not repeat a
 change that already took effect."""
 
+RECHECK = """The site was changed after your last reading of it. Read the affected pages once more and confirm that
+each change took effect exactly once and nothing else changed. Do not repeat a change that took effect."""
+
 
 @dataclass
 class AgentState:
@@ -59,6 +66,11 @@ class AgentState:
     calls: dict = field(default_factory=dict)  # tool and arguments -> last result
     changes: int = 0  # accepted form submissions
     audited: bool = False
+    instruction: str = ""
+    requirements: list = field(default_factory=list)  # stated forms of labelled text, each with its source
+    unconfirmed: bool = False  # the site was changed and not read again since
+    reminded: bool = False
+    report: dict = field(default_factory=dict)  # what the model says the screen shows at the end
     started: float = field(default_factory=time.monotonic)
     pace: list = field(default_factory=list)  # seconds taken by recent steps, waiting included
 
@@ -85,14 +97,36 @@ class AgentState:
         return "explore"
 
     def status_line(self):
-        ready = ", ".join(f"{p} {problem or 'ready'}" for p, problem in self.outputs.items())
+        ready = ", ".join(f"{p} {problem or 'ready'}" for p, problem in self.outputs.items()) or "no file needed"
         line = f"\n[{time.monotonic() - self.started:.0f}s of {BUDGET}s used. Outputs: {ready}."
         if self.changes:
             line += f" Site changes accepted: {self.changes}."
         line += {"finalize": " FINAL PHASE. Write every missing output now from the evidence you have, even if some parts are still open.",
                  "compute": " Save the outputs now with everything that is already certain, then complete them.",
                  "explore": ""}[self.phase()]
+        if self.contract and self.contract.gui and self.deadline - time.monotonic() < 120:
+            line += " Little time left. Complete and save what is already certain, then call finish."
         return line + "]"
+
+    def finish(self, arguments):
+        """End a screen task once its outputs exist and the screen was checked again. The result says
+        who confirmed it, because the application state itself cannot be verified from here."""
+        args = json.loads(arguments)
+        if not isinstance(args, dict) or not isinstance(args.get("evidence"), str) or not isinstance(
+                args.get("unresolved"), list):
+            raise ValueError("finish needs evidence (text) and unresolved (a JSON array).")
+        if self.missing:
+            return "Not finished. Missing or invalid: " + ", ".join(self.missing), False
+        if not self.contract.gui.actions:
+            return "Not finished. Nothing has been done on the screen yet.", False
+        if not self.audited and self.deadline - time.monotonic() > 60:
+            self.audited = True
+            return CHECK, True
+        self.report = {"evidence": args["evidence"][:2000], "unresolved": [str(u)[:300] for u in args["unresolved"][:20]],
+                       "outputs": "readable" if self.outputs else "none required",
+                       "application_state": "reported by the model from the screen, not independently verified"}
+        self.status = "completed_with_unresolved" if args["unresolved"] else "completed"
+        return "Finished.", True
 
     def compact(self):
         """Shrink old evidence in stages. Instructions and recent exchanges stay complete."""
@@ -151,7 +185,7 @@ class TomtitAgent(BaseAgent):
         return "tomtit"
 
     def version(self) -> str:
-        return "0.4.0"
+        return "0.5.3"
 
     async def setup(self, environment: BaseEnvironment) -> None:
         self.logs_dir.mkdir(parents=True, exist_ok=True)
@@ -162,7 +196,9 @@ class TomtitAgent(BaseAgent):
             agent={"name": self.name(), "version": self.version(), "model_name": model,
                    "tool_definitions": state.contract.tools() if state.contract else []},
             steps=state.steps,
-            extra={"status": state.status, "outputs_readable": state.verified},
+            extra={"configuration": {"model": MODEL, "reasoning": REASONING, "temperature": TEMPERATURE or "default"},
+                   "status": state.status, "outputs_readable": bool(state.outputs) and state.verified,
+                   **({"completion": state.report} if state.report else {})},
         )
         tmp = self.logs_dir / "trajectory.json.tmp"
         tmp.write_text(trajectory.model_dump_json(exclude_none=True), encoding="utf-8")
@@ -174,11 +210,14 @@ class TomtitAgent(BaseAgent):
         messages = [{"role": "system", "content": SYSTEM},
                     {"role": "user", "content": instruction.replace(key, "[redacted]")}]
         state = AgentState(None, messages, time.monotonic() + BUDGET)
+        state.instruction = instruction
+        state.requirements = requirements(instruction, "instruction")
         state.steps = [{"step_id": i, "source": m["role"], "message": m["content"]}
                        for i, m in enumerate(messages, 1)]
         try:
             contract = state.contract = Contract.parse(instruction)
             state.outputs = dict.fromkeys(contract.outputs, "missing")
+            state.verified = not contract.outputs
             async with model.client, asyncio.timeout(BUDGET):
                 state.contract = await prepare(environment, contract, state.deadline)
                 if state.contract.inputs != contract.inputs or len(state.contract.tools()) > 1:
@@ -221,6 +260,8 @@ class TomtitAgent(BaseAgent):
                         "Use web_submit only for explicitly requested changes to observed forms. "
                         "Check the object, fields and result before any further change. Never repeat an uncertain POST."
                     )
+                if contract.gui:
+                    messages[0]["content"] += GUIDE
                 state.steps[0]["message"] = messages[0]["content"]
                 await self._loop(state, model, environment, context, key)
         except TimeoutError:
@@ -235,9 +276,35 @@ class TomtitAgent(BaseAgent):
                 state.status = "interrupted"
             self.save_trajectory(state, model.name)
 
+    async def _notes(self, state, environment):
+        if '"' not in state.instruction or not state.contract.outputs:
+            return ""
+        try:
+            data = await json_outputs(environment, state.contract, state.deadline)
+        except (TimeoutError, ValueError):
+            return ""
+        notes = [n for path, value in data.items() for n in date_notes(state.instruction, path, value)]
+        return "\nCheck these values: " + "; ".join(notes) if notes else ""
+
     async def _loop(self, state, model, environment, context, key):
         failures, auditing = 0, False
-        for _ in range(MAX_STEPS):
+        gui = state.contract.gui
+
+        async def ask(messages, tools, target):
+            """A side question about the last image. It is counted and recorded with the current step."""
+            response = await model.complete(messages, tools, True, state.deadline)
+            usage, calls = response.usage, response.choices[0].message.tool_calls if response.choices else None
+            if usage:
+                context.n_input_tokens = (context.n_input_tokens or 0) + usage.prompt_tokens
+                context.n_output_tokens = (context.n_output_tokens or 0) + usage.completion_tokens
+            state.steps[-1]["extra"].setdefault("located", []).append({
+                "target": target.replace(key, "[redacted]"), "response_id": response.id,
+                "answer": (calls[0].function.arguments if calls else "").replace(key, "[redacted]")[:200],
+                "prompt_tokens": usage.prompt_tokens if usage else None,
+                "completion_tokens": usage.completion_tokens if usage else None})
+            return response
+
+        for _ in range(MAX_SCREEN_STEPS if gui else MAX_STEPS):
             if state.deadline - time.monotonic() < 20:
                 state.status = "deadline"
                 return
@@ -245,8 +312,10 @@ class TomtitAgent(BaseAgent):
             state.compact()
             tools = state.contract.tools()
             if state.phase() == "finalize":
-                tools = [t for t in tools if t["function"]["name"] in ("run_shell", "web_submit")]
-            response = await model.complete(state.messages, tools, not state.verified or auditing, state.deadline)
+                tools = [t for t in tools if t["function"]["name"] in ("run_shell", "web_submit", "screen", "finish")
+                         or state.unconfirmed and t["function"]["name"] == "web_read"]
+            required = bool(gui) or not state.verified or auditing  # a screen task ends through finish
+            response = await model.complete(state.messages, tools, required, state.deadline)
             if not response.id or not response.id.strip() or not response.choices:
                 raise ValueError("Missing VNPT response ID or choices")
             choice = response.choices[0]
@@ -257,7 +326,9 @@ class TomtitAgent(BaseAgent):
             content = (message.content or "").replace(key, "[redacted]")
             step = {"step_id": len(state.steps) + 1, "source": "agent",
                     "message": content, "model_name": model.name,
-                    "extra": {"response_id": response.id, "finish_reason": choice.finish_reason}}
+                    "extra": {"response_id": response.id, "finish_reason": choice.finish_reason,
+                              "returned_model": getattr(response, "model", None),
+                              **({"retries": model.retries} if getattr(model, "retries", None) else {})}}
             if response.usage:
                 usage = response.usage
                 context.n_input_tokens = (context.n_input_tokens or 0) + usage.prompt_tokens
@@ -277,14 +348,19 @@ class TomtitAgent(BaseAgent):
                 return
 
             if not calls:
-                if choice.finish_reason == "stop" and state.verified:
+                if choice.finish_reason == "stop" and state.verified and not gui:
                     evidence = state.contract.inputs or state.contract.web
                     if evidence and not state.audited and state.deadline - time.monotonic() > 90:
                         state.audited = auditing = True
                         state.messages += [{"role": "assistant", "content": content or "Done."},
-                                           {"role": "user", "content": AUDIT}]
+                                           {"role": "user", "content": AUDIT + await self._notes(state, environment)}]
                         continue
-                    state.status = "completed"
+                    if state.unconfirmed and not state.reminded and state.deadline - time.monotonic() > 60:
+                        state.reminded = auditing = True
+                        state.messages += [{"role": "assistant", "content": content or "Done."},
+                                           {"role": "user", "content": RECHECK}]
+                        continue
+                    state.status = "completed_unconfirmed_change" if state.unconfirmed else "completed"
                     return
                 state.messages.append({"role": "user", "content": "Use the tool to create and verify the output."})
                 failures += 1
@@ -305,9 +381,22 @@ class TomtitAgent(BaseAgent):
                         elif call.function.name == "read_pdf":
                             text, ok = await read_pdf(call, environment, state.contract, state.deadline)
                             if ok:
-                                state.documents.add(step["tool_calls"][0]["arguments"]["path"])
+                                path = step["tool_calls"][0]["arguments"]["path"]
+                                state.documents.add(path)
+                                state.requirements += [r for r in requirements(text, path) if r not in state.requirements]
+                        elif call.function.name == "screen" and gui:
+                            text, image = await screen_action(call, environment, gui, state.deadline, execute,
+                                                              state.requirements, ask)
+                            ok = image is not None
+                        elif call.function.name == "finish" and gui:
+                            text, ok = state.finish(call.function.arguments)
                         elif call.function.name in ("web_read", "web_submit"):
-                            text, ok = await web_action(call, environment, state.contract.web, state.deadline)
+                            text, ok = await web_action(call, environment, state.contract.web, state.deadline,
+                                                        state.requirements)
+                            if call.function.name == "web_submit":
+                                state.unconfirmed = True  # also when the outcome is unknown
+                            elif ok:
+                                state.unconfirmed = False
                             if ok and call.function.name == "web_submit":
                                 state.changes += 1
                         else:
@@ -343,6 +432,8 @@ class TomtitAgent(BaseAgent):
                     state.messages.append({"role": "tool", "tool_call_id": call.id, "content": observation})
                 step["observation"] = {"results": results}
                 self.save_trajectory(state, model.name)
+                if state.report:
+                    return
             state.pace.append(time.monotonic() - began)
             if failures >= MAX_FAILURES:
                 state.status = "no_progress"

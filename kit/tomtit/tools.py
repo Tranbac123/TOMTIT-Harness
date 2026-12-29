@@ -9,8 +9,11 @@ import shlex
 import time
 from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
+from types import SimpleNamespace
 from urllib.parse import urlsplit
 
+from .constraints import absent, violations
+from .gui import FINISH, SCREEN, Gui, gui_scope
 
 TOOLS = [{"type": "function", "function": {
     "name": "run_shell",
@@ -79,6 +82,7 @@ class Web:
     visited: set = field(default_factory=set)
     forms: list = field(default_factory=list)
     submitted: set = field(default_factory=set)
+    questioned: set = field(default_factory=set)  # submissions refused once for the model to confirm
     files: dict = field(default_factory=dict)
 
     def __post_init__(self):
@@ -114,6 +118,7 @@ class Contract:
     outputs: tuple[str, ...]
     web: Web | None = None
     roots: tuple[str, ...] = ()
+    gui: Gui | None = None
 
     @property
     def scope(self):
@@ -122,7 +127,8 @@ class Contract:
 
     @classmethod
     def parse(cls, instruction):
-        web = web_scope(instruction)
+        gui = gui_scope(instruction)
+        web = None if gui else web_scope(instruction)
         paths = dict.fromkeys(re.findall(r"/app/[\w-]+/[\w./-]*", instruction))
         inputs, outputs = [], []
         for path in paths:
@@ -136,12 +142,12 @@ class Contract:
                     outputs.append(path)
             elif path.endswith("/") or PurePosixPath(path).suffix:
                 inputs.append(path)
-        if not outputs:
+        if not outputs and not gui:  # a screen task may keep its answer inside the application
             raise ValueError("No supported explicit output path")
-        return cls(tuple(inputs), tuple(outputs), web)
+        return cls(tuple(inputs), tuple(outputs), web, gui=gui)
 
     def tools(self):
-        tools = []
+        tools = [SCREEN, FINISH] if self.gui else []
         if self.web:
             tools.append(WEB_READ)
             if self.web.writable:
@@ -270,7 +276,7 @@ async def prepare(environment, contract, deadline):
         packages["openpyxl"] = "openpyxl==3.1.5 et-xmlfile==2.0.0"
     if contract.web or any(p.lower().endswith(".pdf") for p in contract.inputs):
         packages["pypdfium2"] = "pypdfium2==4.30.0"
-    if VIEW in contract.tools():
+    if contract.gui or VIEW in contract.tools():
         packages["PIL"] = "pillow==11.3.0"
     if contract.web:
         packages["bs4"] = "beautifulsoup4==4.13.5 soupsieve==2.8 typing-extensions==4.15.0"
@@ -301,7 +307,7 @@ async def prepare(environment, contract, deadline):
             cwd="/app", timeout_sec=limit,
         )
     if result.return_code:
-        error = (result.stderr or "").lower()
+        error = ((result.stdout or "") + (result.stderr or "")).lower()
         reason = next((s for s in ("no module named pip", "certificate", "timed out",
                                   "network", "no matching distribution") if s in error), "pip error")
         raise RuntimeError(f"Task dependency unavailable ({reason})")
@@ -332,11 +338,30 @@ def readable(contract):
     return contract.inputs + (tuple(contract.web.files.values()) if contract.web else ())
 
 
+def observed_attachment(contract, path):
+    """The link for a file name that is not an input, if exactly one link seen on the task site has that name.
+    Nothing is guessed: without such a link the result is None, and several of them are an error."""
+    name = PurePosixPath(path).name if isinstance(path, str) else ""
+    if not contract.web or path in readable(contract) or path in contract.web.links or not PurePosixPath(name).suffix:
+        return None
+    if "://" in path:  # a full address must have been seen exactly as given
+        return None
+    site = urlsplit(contract.web.start)
+    found = sorted(link for link in contract.web.links if (parts := urlsplit(link)).scheme == site.scheme
+                   and parts.netloc == site.netloc and PurePosixPath(parts.path).name == name)
+    if len(found) > 1:
+        raise ValueError(f"{len(found)} attachments are named {name}: " + " ".join(found[:5]) + ". Give the full address.")
+    return found[0] if found else None
+
+
 async def view_image(call, environment, contract, deadline):
     args = json.loads(call.function.arguments)
     if not isinstance(args, dict) or set(args) - {"path", "page"}:
         raise ValueError("view_image takes only path and page.")
     path, page = args.get("path"), args.get("page", 1)
+    if (link := observed_attachment(contract, path)) and link not in contract.web.files:
+        raise ValueError(f"This is the attachment {link}. Open it with web_read first, then view it by that address.")
+    path = link or path
     if contract.web and path in contract.web.files:
         path = contract.web.files[path]
     if (path not in readable(contract) or not path.lower().endswith(IMAGES + (".pdf",))
@@ -386,6 +411,10 @@ async def read_pdf(call, environment, contract, deadline):
     path, offset = args.get("path"), args.get("offset", 0)
     if not isinstance(path, str) or type(offset) is not int or offset < 0:
         raise ValueError("path must be a string and offset a whole number from 0.")
+    if link := observed_attachment(contract, path):
+        found = SimpleNamespace(function=SimpleNamespace(name="read_pdf", arguments=json.dumps({**args, "path": link})))
+        text, ok = await web_action(found, environment, contract.web, deadline)
+        return f"[{path} is not an input file. This is the attachment of that name: {link}]\n{text}", ok
     if contract.web and path in contract.web.links:
         return await web_action(call, environment, contract.web, deadline)
     if not path.lower().endswith(TEXTS):
@@ -394,7 +423,7 @@ async def read_pdf(call, environment, contract, deadline):
         return "Not an input file. Use an exact path from input_files or a full observed attachment URL.", False
     result = await execute(environment, _READ, [path], deadline)
     if result.return_code:
-        reason = ((result.stderr or "").strip().splitlines() or ["unknown error"])[-1][:200]
+        reason = (((result.stdout or "") + (result.stderr or "")).strip().splitlines() or ["unknown error"])[-1][:200]
         return f"The document could not be read: {reason}", False
     document = json.loads(result.stdout)
     text, notes = document["text"].strip(), document["notes"]
@@ -520,6 +549,10 @@ def submit():
     supplied = request['fields']
     if not set(supplied) <= visible or not set(supplied) <= set(controls):
         raise ValueError('Invalid fields')
+    known = ' '.join(p.get('text', '') for p in load_pages().values()) + str(controls) + str(page)
+    unseen = [c for c in request['codes'] if c.strip() not in known]
+    if unseen:
+        sys.exit('UNSEEN ' + ', '.join(unseen))
     data = [(e['name'],e.get('value','')) for e in form.select('input[type=hidden][name]')]
     data.extend(supplied.items())
     return describe(*fetch(action, url.urlencode(data).encode()))
@@ -597,7 +630,20 @@ async def kept_urls(name, environment, web, deadline):
     return unread
 
 
-async def web_action(call, environment, web, deadline):
+def check_payload(fields, form, required):
+    """Compare the exact outgoing text with the stated requirements. Returns errors and questions."""
+    errors, questions = [], []
+    for value in fields.values():
+        errors += violations(value, [r for r in required if r.source == "instruction"])
+        questions += violations(value, [r for r in required if r.source != "instruction"])
+    text = max(fields.values(), key=len, default="")
+    stated = [r for r in required if r.source == "instruction"]
+    if stated and ("\n" in text or len(text) > 120) and (missing := absent(text, stated)):
+        questions.append("the text has no line labelled " + ", ".join(missing))
+    return errors, questions
+
+
+async def web_action(call, environment, web, deadline, required=()):
     args = json.loads(call.function.arguments)
     if not web or not isinstance(args, dict):
         raise ValueError("No website is available for this task." if not web else "Arguments must be a JSON object.")
@@ -623,8 +669,19 @@ async def web_action(call, environment, web, deadline):
         signature = json.dumps([form[:3], fields], sort_keys=True)
         if signature in web.submitted:
             raise ValueError("This exact submission was already sent. Read the page again to see its effect.")
+        errors, questions = check_payload(fields, form, required)
+        if errors:
+            raise ValueError("Not sent. " + "; ".join(errors) + ".")
+        confirmed = signature in web.questioned
+        if questions and not confirmed:
+            web.questioned.add(signature)
+            raise ValueError("Not sent yet: " + "; ".join(questions) + ". Correct it. If it is right as it is, send the "
+                             "same call again.")
         web.submitted.add(signature)
-        request = {"urls": [form[0]], "form": form, "fields": fields}
+        # An e-mail address should come from the site or a document, not from memory. A code may follow from the
+        # request, such as another size of a product, and the site checks it.
+        codes = [] if confirmed else [v for v in fields.values() if re.fullmatch(r"[\w.+-]+@[\w-]+(\.[\w-]+)+", v.strip())]
+        request = {"urls": [form[0]], "form": form, "fields": fields, "codes": codes}
     else:
         left = 0
         if "urls_from" in args:
@@ -668,6 +725,14 @@ async def web_action(call, environment, web, deadline):
         if not posting:
             return await recover(environment, web, request["urls"], deadline)
         result = None
+    # The environment may return the message of a stopped script in either stream.
+    message = (result.stdout or "") + (getattr(result, "stderr", None) or "") if result else ""
+    if posting and result and result.return_code and "UNSEEN " in message:
+        web.submitted.discard(signature)
+        web.questioned.add(signature)
+        raise ValueError(f"Not sent yet: {message.split('UNSEEN ', 1)[1].strip()[:300]} is not on the pages read so "
+                         "far. Check it for a typing error. If it comes from the task or a document, it is fine: send the "
+                         "same call again.")
     if result is None or result.return_code:
         return ("POST outcome unknown. Re-read the page before any further action." if posting
                 else "Web read failed. Try a single observed page."), False
@@ -929,6 +994,16 @@ async def inspect_outputs(environment, contract, deadline):
     if result.return_code:
         return dict.fromkeys(contract.outputs, "unknown")
     return json.loads(result.stdout)
+
+
+async def json_outputs(environment, contract, deadline):
+    """Contents of the JSON outputs by path, for advice about value forms."""
+    paths = [p for p in contract.outputs if p.endswith(".json")]
+    script = ("import json\ndata = {}\nfor path in sys.argv[1:]:\n    try:\n        text = open(path, encoding='utf-8-sig')"
+              ".read(200000)\n        data[path] = json.loads(text)\n    except (OSError, ValueError):\n        pass\n"
+              "print(json.dumps(data))")
+    result = await execute(environment, script, paths, deadline)
+    return json.loads(result.stdout) if not result.return_code else {}
 
 
 async def verify(environment, contract, deadline):
