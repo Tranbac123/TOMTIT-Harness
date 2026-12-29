@@ -52,12 +52,14 @@ WEB_READ = {"type": "function", "function": {
     "description": "Read one or more listed local HTML pages with the task session. Follow visible links only. "
                    "Attachments are saved in the task and their path is reported.",
     "parameters": {"type": "object", "properties": {
+        "urls_from": {"type": "string", "description": "Instead of urls: the name of a list of full URLs that a script "
+                                                       f"kept. Reads the next {MAX_PAGES} unread ones."},
         "urls": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": MAX_PAGES,
                  "description": f"Up to {MAX_PAGES} full URLs seen on earlier pages. Pick the ones the task needs."},
         "offset": {"type": "integer", "minimum": 0},
         "follow": {"type": "string", "description": f"Additionally read up to {MAX_PAGES} unread links from these pages whose path starts with this prefix, "
                                   "in page order. To read chosen links only, list them in urls."}},
-        "required": ["urls"], "additionalProperties": False},
+        "additionalProperties": False},
 }}
 WEB_SUBMIT = {"type": "function", "function": {
     "name": "web_submit",
@@ -572,6 +574,29 @@ except Exception:
 """
 
 
+# One kept variable as JSON, if it is a list of strings.
+_LIST = VARIABLES + """
+import sys
+with open('/tmp/tomtit-variables.json', encoding='utf-8') as f:
+    value = load_variables(f.read())[0].get(sys.argv[1])
+ok = isinstance(value, (list, tuple, set)) and all(isinstance(v, str) for v in value)
+print(json.dumps(list(value) if ok else None))
+"""
+
+
+async def kept_urls(name, environment, web, deadline):
+    if not isinstance(name, str) or not name.isidentifier():
+        raise ValueError("urls_from must be the name of a kept variable.")
+    result = await execute(environment, _LIST, [name], deadline)
+    urls = json.loads(result.stdout) if not result.return_code else None
+    if not urls:
+        raise ValueError(f"No kept list of URL strings named {name}. Build it with run_shell first.")
+    unread = [u for u in dict.fromkeys(urls) if u not in web.visited]
+    if not unread:
+        raise ValueError(f"All {len(urls)} pages of {name} are already in web_pages.")
+    return unread
+
+
 async def web_action(call, environment, web, deadline):
     args = json.loads(call.function.arguments)
     if not web or not isinstance(args, dict):
@@ -601,6 +626,12 @@ async def web_action(call, environment, web, deadline):
         web.submitted.add(signature)
         request = {"urls": [form[0]], "form": form, "fields": fields}
     else:
+        left = 0
+        if "urls_from" in args:
+            if "urls" in args:
+                raise ValueError("Use either urls or urls_from.")
+            unread = await kept_urls(args.pop("urls_from"), environment, web, deadline)
+            args["urls"], left = unread[:MAX_PAGES], len(unread[MAX_PAGES:])
         urls = args.get("urls")
         if (set(args) - {"urls", "offset", "follow"} or not isinstance(urls, list)
                 or not all(isinstance(u, str) for u in urls)):
@@ -642,6 +673,8 @@ async def web_action(call, environment, web, deadline):
                 else "Web read failed. Try a single observed page."), False
     pages = json.loads(result.stdout)
     rest = pages.pop() if "url" not in pages[-1] else {}
+    if not posting and left:
+        rest["listed"] = left
     summary = []
     for page in pages:
         web.visited.add(page["url"])
@@ -669,6 +702,8 @@ async def web_action(call, environment, web, deadline):
         chunk += "\n[Out of time. Request these again: " + " ".join(rest["unread"]) + "]"
     if rest.get("remaining"):
         chunk += f"\n[{rest['remaining']} more unread links match follow. Repeat the call, or list only the needed URLs.]"
+    if rest.get("listed"):
+        chunk += f"\n[{rest['listed']} more unread URLs in the list. Repeat the call.]"
     if rest.get("failed"):
         chunk += "\n[Could not be read: " + " ".join(rest["failed"]) + "]"
     return f"Cached {len(web.visited)} pages in web_pages.\n" + chunk, True

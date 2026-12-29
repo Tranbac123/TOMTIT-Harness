@@ -89,8 +89,8 @@ class AgentState:
         line = f"\n[{time.monotonic() - self.started:.0f}s of {BUDGET}s used. Outputs: {ready}."
         if self.changes:
             line += f" Site changes accepted: {self.changes}."
-        line += {"finalize": " FINAL PHASE. Write every missing output now from the evidence you have.",
-                 "compute": " Stop exploring. Compute the result and write the outputs.",
+        line += {"finalize": " FINAL PHASE. Write every missing output now from the evidence you have, even if some parts are still open.",
+                 "compute": " Save the outputs now with everything that is already certain, then complete them.",
                  "explore": ""}[self.phase()]
         return line + "]"
 
@@ -216,7 +216,7 @@ class TomtitAgent(BaseAgent):
                         "Each row is a list of cell strings. Use it to process complete data even when "
                         "the observation is truncated. web_read can follow a specific visible "
                         "detail-link path prefix with follow. When a list has many entries, first select the needed "
-                        f"ones from its table with run_shell, then pass up to {MAX_PAGES} of their full URLs to web_read. "
+                        f"ones from its table with run_shell, then read them all with web_read and urls_from set to the name of that list of full URLs. "
                         "Read linked details in groups, record relevant facts and verify the result. "
                         "Use web_submit only for explicitly requested changes to observed forms. "
                         "Check the object, fields and result before any further change. Never repeat an uncertain POST."
@@ -316,7 +316,7 @@ class TomtitAgent(BaseAgent):
                             state.outputs = await inspect_outputs(environment, state.contract, state.deadline)
                             # An empty folder can be the right answer, so it only shows in the status line.
                             state.verified = not any(v and v != "empty folder" for v in state.outputs.values())
-                        elif call.function.name in ("read_pdf", "web_read") and state.has_seen(text):
+                        elif ok and call.function.name in ("read_pdf", "web_read") and state.has_seen(text):
                             # Reread of an unchanged source that is still in context.
                             text, ok = "Unchanged. The full text is above. Continue with the next step.", False
                         signature = (call.function.name, call.function.arguments)

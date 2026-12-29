@@ -101,8 +101,9 @@ def decode_text(raw):
     best, second = order[:2]
     wrong = {n: round((1 - share) * words) for n, (share, words) in shares.items()}
     summary = ", ".join(f"{n} {shares[n][0]:.0%}" for n in order)
-    # Short words can look valid in two encodings, so the runner-up must fail on several of them.
-    if shares[best][0] < 0.8 or wrong[second] - wrong[best] < 4:
+    # Short words can look valid in two encodings, so the runner-up must fail on several of them. A gap of
+    # three made no wrong decision in 6,000 random samples and rarely leaves texts of 12 or more words open.
+    if shares[best][0] < 0.8 or wrong[second] - wrong[best] < 3:
         return None, (f"Not UTF-8 (first invalid byte at {first}) and the encoding is unclear. Possible Vietnamese words "
                       f"by encoding: {summary}. Read the raw bytes in run_shell and decide from the task's documents.")
     text = texts[best]

@@ -102,6 +102,13 @@ def test_known_bytes():
     assert decode_text(vni)[0] == "Công ty Cổ phần Thương mại, đã nhận đủ hàng"
 
 
+@pytest.mark.parametrize("name", ["TCVN3", "VNI-Windows", "VISCII", "CP1258"])
+def test_too_little_text_is_reported_as_unclear(name):
+    # Two short words fit several encodings. The report names the candidates instead of picking one.
+    text, report = decode_text(encoded("ma,ten\n1,Hà\n2,Lê", name))
+    assert text is None and "unclear" in report and name in report
+
+
 def test_unclear_or_damaged_text_is_not_guessed():
     assert decode_text("Tiếng Việt".encode())[1] == "Encoding: UTF-8."
     assert decode_text("Tiếng Việt".encode("utf-16"))[0] == "Tiếng Việt"
@@ -185,3 +192,48 @@ def test_time_kept_for_the_outputs_follows_the_pace():
     assert state.reserve() == 210 and state.phase() == "finalize"
     state.pace = [300] * 4
     assert state.reserve() == 240
+
+
+def test_failed_reads_are_never_called_unchanged(tmp_path, monkeypatch):
+    from harbor.models.agent.context import AgentContext
+    from openai.types.chat import ChatCompletion
+    from tomtit.agent import TomtitAgent
+    from tomtit.model import Model
+    monkeypatch.setenv("VNPTAI_MODELS", "example/v-swift")
+    monkeypatch.setenv("TOMTIT_TEST_KEY", "synthetic-secret")
+    (tmp_path / "files").mkdir()
+    (tmp_path / "files" / "bad.pdf").write_bytes(b"%PDF-1.4 broken")
+    agent = TomtitAgent(logs_dir=tmp_path, model_name="openai/example/v-swift", base_url="https://example.invalid/v1",
+                        model_api_key_name="TOMTIT_TEST_KEY", model_api_format="openai_chat_completions")
+    count = 0
+    async def complete(self, messages, tools, required, deadline):
+        nonlocal count
+        count += 1
+        message = {"role": "assistant", "content": None, "tool_calls": [{"id": f"c{count}", "type": "function", "function": {
+            "name": "read_pdf", "arguments": json.dumps({"path": "/app/files/bad.pdf", "offset": count - 1})}}]}
+        return ChatCompletion.model_validate(dict(id=f"r{count}", model="m", object="chat.completion", created=1,
+                                                  choices=[dict(index=0, finish_reason="tool_calls", message=message)]))
+    monkeypatch.setattr(Model, "complete", complete)
+    asyncio.run(agent.run("Read /app/files/bad.pdf. Write /app/output/a.json", Fixture(tmp_path), AgentContext()))
+    trace = (tmp_path / "trajectory.json").read_text()
+    assert "Unchanged" not in trace and trace.count("PDF is damaged") == 6 and "no_progress" in trace
+
+
+def test_pages_can_be_read_from_a_kept_list(tmp_path):
+    from test_tomtit import SITE, Site, site_contract
+    from tomtit.tools import MAX_PAGES, web_action
+    pages = {f"/item/{i}": (0, f"<p>Detail {i}</p>") for i in range(50)}
+    env = Site(tmp_path, {"/list": (0, "".join(f'<a href="/item/{i}">{i}</a>' for i in range(50))), **pages})
+    contract = site_contract()
+    def read(**args):
+        return asyncio.run(web_action(call("web_read", **args), env, contract.web, time.monotonic() + 40))
+    read(urls=[SITE + "/list"])
+    script(env, contract, f"chosen = ['{SITE}/item/%d' % i for i in range(50)]\nforged = ['{SITE}/admin']\nnumber = 5")
+    text, ok = read(urls_from="chosen")
+    assert ok and "Detail 0" in text and f"{50 - MAX_PAGES} more unread URLs" in text
+    text, ok = read(urls_from="chosen")
+    assert ok and "Detail 49" in text and "more unread" not in text
+    for args, reason in (({"urls_from": "chosen"}, "already in web_pages"), ({"urls_from": "forged"}, "did not appear as a link"),
+                         ({"urls_from": "number"}, "No kept list"), ({"urls_from": "x", "urls": []}, "either urls or")):
+        with pytest.raises(ValueError, match=reason):
+            read(**args)
