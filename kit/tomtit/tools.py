@@ -15,7 +15,8 @@ from urllib.parse import urlsplit
 TOOLS = [{"type": "function", "function": {
     "name": "run_shell",
     "description": "Run one Python command in the task. Provide Python source directly "
-                   "or use a python3 heredoc. Each call is fresh.",
+                   "or use a python3 heredoc. Plain data variables (lists, dicts, text, numbers, dates) are "
+                   "kept for later calls. Functions are not, keep those with save_as.",
     "parameters": {"type": "object", "properties": {
         "command": {"type": "string"},
         "save_as": {"type": "string", "description": "Remember this successful Python block under a short name."},
@@ -34,6 +35,8 @@ VIEW = {"type": "function", "function": {
 MAX_PAGES = 40  # pages read by one web_read call
 FILES = "/tmp/tomtit-files/"  # attachments downloaded from the task site
 WHEELS = Path(__file__).parent / "wheels"
+TEXTCODEC = (Path(__file__).parent / "textcodec.py").read_text(encoding="utf-8")  # also runs in the task
+VARIABLES = (Path(__file__).parent / "variables.py").read_text(encoding="utf-8")
 TEXTS = (".pdf", ".txt", ".csv", ".xml")
 IMAGES = (".png", ".jpg", ".jpeg", ".webp")
 READ_PDF = {"type": "function", "function": {
@@ -49,12 +52,14 @@ WEB_READ = {"type": "function", "function": {
     "description": "Read one or more listed local HTML pages with the task session. Follow visible links only. "
                    "Attachments are saved in the task and their path is reported.",
     "parameters": {"type": "object", "properties": {
+        "urls_from": {"type": "string", "description": "Instead of urls: the name of a list of full URLs that a script "
+                                                       f"kept. Reads the next {MAX_PAGES} unread ones."},
         "urls": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": MAX_PAGES,
                  "description": f"Up to {MAX_PAGES} full URLs seen on earlier pages. Pick the ones the task needs."},
         "offset": {"type": "integer", "minimum": 0},
         "follow": {"type": "string", "description": f"Additionally read up to {MAX_PAGES} unread links from these pages whose path starts with this prefix, "
                                   "in page order. To read chosen links only, list them in urls."}},
-        "required": ["urls"], "additionalProperties": False},
+        "additionalProperties": False},
 }}
 WEB_SUBMIT = {"type": "function", "function": {
     "name": "web_submit",
@@ -347,6 +352,33 @@ async def view_image(call, environment, contract, deadline):
     return f"Image {path} page {page}", "data:image/jpeg;base64," + data
 
 
+# Text of one listed document, with the encoding or the limits of the extraction.
+_READ = TEXTCODEC + """
+import json, sys
+from pathlib import Path
+path = Path(sys.argv[1])
+if not path.is_file() or path.resolve() != path:
+    sys.exit('Not a regular file.')
+raw = path.read_bytes()
+if raw.startswith(b'%PDF-') or sys.argv[1].lower().endswith('.pdf'):
+    import pypdfium2 as pdf
+    try:
+        doc = pdf.PdfDocument(raw)
+    except pdf.PdfiumError as error:
+        sys.exit('PDF needs a password.' if 'assword' in str(error) else 'PDF is damaged or not a PDF.')
+    pages = [page.get_textpage().get_text_bounded() for page in doc]
+    doc.close()
+    text, notes = '\\n'.join(pages), ' '.join(page_problems(pages))
+else:
+    text, notes = decode_text(raw)
+    if notes == 'Encoding: UTF-8.':
+        notes = ''
+    if text is None:
+        text = 'First bytes: ' + repr(raw[:300])
+print(json.dumps({'text': text[:200000], 'notes': notes}))
+"""
+
+
 async def read_pdf(call, environment, contract, deadline):
     args = json.loads(call.function.arguments)
     if not isinstance(args, dict) or set(args) - {"path", "offset"}:
@@ -360,20 +392,18 @@ async def read_pdf(call, environment, contract, deadline):
         raise ValueError(f"read_pdf opens only {', '.join(TEXTS)} inputs. Use run_shell or view_image for other files.")
     if path not in readable(contract):
         return "Not an input file. Use an exact path from input_files or a full observed attachment URL.", False
-    code = ("print(pdf_text(" + repr(path) + "))" if path.lower().endswith(".pdf")
-            else "print(open(" + repr(path) + ", encoding='utf-8-sig').read(50000))")
-    result = await execute(environment, _WRAPPER, [
-        "\n".join(contract.scope), "", code
-    ], deadline)
+    result = await execute(environment, _READ, [path], deadline)
     if result.return_code:
-        return "Text unavailable. Use view_image for PDF pages or inspect raw bytes for legacy text.", False
-    text = (result.stdout or "").strip()
-    if not text:
-        return "No text layer. Use view_image on each relevant page.", True
+        reason = ((result.stderr or "").strip().splitlines() or ["unknown error"])[-1][:200]
+        return f"The document could not be read: {reason}", False
+    document = json.loads(result.stdout)
+    text, notes = document["text"].strip(), document["notes"]
     chunk = text[offset:offset + 6000]
     if len(text) > offset + 6000:
         chunk += f"\n[More text at offset={offset + 6000}]"
-    return chunk, True
+    if notes:
+        chunk = f"[{notes}]\n" + chunk
+    return chunk or "The file is empty.", bool(text) or not path.lower().endswith(".pdf")
 
 
 # Page cache, written only by _WEB. One JSON line per page, so a stopped request keeps what it has
@@ -544,6 +574,29 @@ except Exception:
 """
 
 
+# One kept variable as JSON, if it is a list of strings.
+_LIST = VARIABLES + """
+import sys
+with open('/tmp/tomtit-variables.json', encoding='utf-8') as f:
+    value = load_variables(f.read())[0].get(sys.argv[1])
+ok = isinstance(value, (list, tuple, set)) and all(isinstance(v, str) for v in value)
+print(json.dumps(list(value) if ok else None))
+"""
+
+
+async def kept_urls(name, environment, web, deadline):
+    if not isinstance(name, str) or not name.isidentifier():
+        raise ValueError("urls_from must be the name of a kept variable.")
+    result = await execute(environment, _LIST, [name], deadline)
+    urls = json.loads(result.stdout) if not result.return_code else None
+    if not urls:
+        raise ValueError(f"No kept list of URL strings named {name}. Build it with run_shell first.")
+    unread = [u for u in dict.fromkeys(urls) if u not in web.visited]
+    if not unread:
+        raise ValueError(f"All {len(urls)} pages of {name} are already in web_pages.")
+    return unread
+
+
 async def web_action(call, environment, web, deadline):
     args = json.loads(call.function.arguments)
     if not web or not isinstance(args, dict):
@@ -573,6 +626,12 @@ async def web_action(call, environment, web, deadline):
         web.submitted.add(signature)
         request = {"urls": [form[0]], "form": form, "fields": fields}
     else:
+        left = 0
+        if "urls_from" in args:
+            if "urls" in args:
+                raise ValueError("Use either urls or urls_from.")
+            unread = await kept_urls(args.pop("urls_from"), environment, web, deadline)
+            args["urls"], left = unread[:MAX_PAGES], len(unread[MAX_PAGES:])
         urls = args.get("urls")
         if (set(args) - {"urls", "offset", "follow"} or not isinstance(urls, list)
                 or not all(isinstance(u, str) for u in urls)):
@@ -614,6 +673,8 @@ async def web_action(call, environment, web, deadline):
                 else "Web read failed. Try a single observed page."), False
     pages = json.loads(result.stdout)
     rest = pages.pop() if "url" not in pages[-1] else {}
+    if not posting and left:
+        rest["listed"] = left
     summary = []
     for page in pages:
         web.visited.add(page["url"])
@@ -641,6 +702,8 @@ async def web_action(call, environment, web, deadline):
         chunk += "\n[Out of time. Request these again: " + " ".join(rest["unread"]) + "]"
     if rest.get("remaining"):
         chunk += f"\n[{rest['remaining']} more unread links match follow. Repeat the call, or list only the needed URLs.]"
+    if rest.get("listed"):
+        chunk += f"\n[{rest['listed']} more unread URLs in the list. Repeat the call.]"
     if rest.get("failed"):
         chunk += "\n[Could not be read: " + " ".join(rest["failed"]) + "]"
     return f"Cached {len(web.visited)} pages in web_pages.\n" + chunk, True
@@ -666,7 +729,7 @@ async def recover(environment, web, urls, deadline):
 
 # Run inside the official container only. Limit accidental reads/writes even for
 # dynamically assembled paths. openpyxl needs private scratch space to save.
-_WRAPPER = "import os, sys, tempfile, json, shutil" + _PAGES + _WALK + """
+_WRAPPER = TEXTCODEC + VARIABLES + "import os, sys, tempfile, json, shutil" + _PAGES + _WALK + """
 scope, outputs = sys.argv[1].splitlines(), sys.argv[2].splitlines()
 inputs = walk(scope)
 web_pages = load_pages() if len(sys.argv) > 4 else {}
@@ -681,6 +744,16 @@ def split(paths):
 in_files, in_dirs = split(scope)
 out_files, out_dirs = split(outputs)
 parents = {os.path.dirname(p.rstrip('/')) for p in (*out_files, *out_dirs)}
+def text_file(path):
+    if path not in inputs:
+        raise ValueError('Expected a listed input file')
+    with open(path, 'rb') as f:
+        text, notes = decode_text(f.read())
+    if text is None:
+        raise ValueError(notes)
+    if notes != 'Encoding: UTF-8.':
+        print('[' + path + ': ' + notes + ']')
+    return text
 def pdf_text(path):
     if path not in inputs or not path.lower().endswith('.pdf'):
         raise ValueError('Expected a listed PDF')
@@ -690,6 +763,14 @@ def pdf_text(path):
         return '\\n'.join(page.get_textpage().get_text_bounded() for page in doc)
     finally:
         doc.close()
+# Opened before the guard, which then keeps scripts away from it.
+store = open('/tmp/tomtit-variables.json', 'a+', encoding='utf-8')
+store.seek(0)
+kept_before, warning = load_variables(store.read())
+secrets = []
+if os.path.isfile('/app/.session'):
+    with open('/app/.session') as f:
+        secrets = [f.read().strip().partition('=')[2]]
 scratch = os.path.realpath(tempfile.mkdtemp())
 tempfile.tempdir = scratch
 libraries = tuple(os.path.realpath(p) + '/' for p in sys.path if p)
@@ -727,7 +808,26 @@ def guard(event, args):
         'os.system','os.exec','os.spawn','os.link','os.symlink','os.chdir','os.fork','os.posix_spawn'):
         raise PermissionError('Operation outside task contract')
 sys.addaudithook(guard)
-exec(sys.argv[3], {'pdf_text': pdf_text, 'input_files': tuple(inputs), 'web_pages': web_pages})
+import codecs, csv, hashlib, io, itertools, math, re, unicodedata
+fixed = {'pdf_text': pdf_text, 'text_file': text_file, 'input_files': tuple(inputs), 'web_pages': web_pages}
+space = {'json': json, 'csv': csv, 're': re, 'math': math, 'io': io, 'collections': collections, 'codecs': codecs,
+         'itertools': itertools, 'hashlib': hashlib, 'unicodedata': unicodedata, **kept_before, **fixed}
+if warning:
+    print(warning)
+try:
+    exec(sys.argv[3], space)
+finally:
+    # Values assigned before an error are kept too, so the next call can continue from there.
+    text, kept, left = dump_variables(space, fixed, secrets)
+    store.seek(0)
+    store.truncate()
+    store.write(text)
+    store.close()
+    kept = [name for name in kept if name not in kept_before]
+    if kept:
+        print('[Kept for later calls: ' + ', '.join(kept[:25]) + (' and more' if len(kept) > 25 else '') + ']')
+    if left:
+        print('[Not kept: ' + ', '.join(left[:10]) + ']')
 """
 
 _CHECK = """
@@ -812,7 +912,8 @@ async def dispatch(call, environment, contract, deadline, blocks=None):
                 "Process less data per call.", False)
     output = (result.stdout or "") + (result.stderr or "")
     if result.return_code and "NameError: name" in output:
-        output += "\nVariables do not persist between calls. Define it here, or use a block kept with save_as."
+        output += ("\nOnly plain data such as lists, dicts, text, numbers and dates is kept between calls. Functions are "
+                   "not. Define it here, or use a block kept with save_as.")
     if len(output) > 5000:
         output = output[:3000] + "\n[truncated]\n" + output[-1900:]
     if result.return_code == 0 and "save_as" in options:

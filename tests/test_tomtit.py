@@ -29,6 +29,7 @@ class Fixture:
         argv = shlex.split(command)
         assert argv[:4] == ["python3", "-I", "-B", "-c"]
         params = [a.replace("/app/", str(self.root) + "/").replace("/tmp/tomtit-deps", self.deps)
+                  .replace("/tmp/tomtit-variables", str(self.root / "variables"))
                   for a in argv[1:]]
         proc = await asyncio.create_subprocess_exec(sys.executable, *params, stdout=-1, stderr=-1)
         out, err = await proc.communicate()
@@ -87,7 +88,7 @@ def test_reusable_blocks(tmp_path):
     first = call("run_shell", command="python3 -c 'value = 3'", save_as="part")
     second = call("run_shell", command="python3 -c 'print(value + 1)'", use=["part"])
     assert asyncio.run(dispatch(first, env, contract, deadline, blocks))[1]
-    assert asyncio.run(dispatch(second, env, contract, deadline, blocks))[0] == "exit=0\n4\n"
+    assert asyncio.run(dispatch(second, env, contract, deadline, blocks))[0].startswith("exit=0\n4\n")
     with pytest.raises(ValueError):
         asyncio.run(dispatch(second, env, contract, deadline, {}))
     raw = call("run_shell", command="import csv\nfrom itertools import product\nprint(42)")
@@ -204,7 +205,8 @@ def test_linked_pdf_requires_observed_url(tmp_path, monkeypatch, capsys):
         request = shlex.split(kwargs["command"])[-1]
         monkeypatch.setattr(sys, "argv", ["fixture", request])
         exec(_WEB.replace("/app/.session", str(session)).replace(
-            "/tmp/tomtit-pages.json", str(tmp_path / "pages.json")), {})
+            "/tmp/tomtit-pages.json", str(tmp_path / "pages.json")).replace(
+            "/tmp/tomtit-files/", str(tmp_path / "saved")), {})
         return SimpleNamespace(return_code=0, stdout=capsys.readouterr().out)
     env.exec = execute_web
     text, ok = asyncio.run(read_pdf(args, env, contract, time.monotonic()+10))
@@ -395,7 +397,7 @@ def test_quota_window_is_shared(monkeypatch):
                                  model_id="example/v-swift", api_key="fixture")
     first, second = model.Model(connection), model.Model(connection)
     async def scenario():
-        await first._reserve(model.TOKENS_PER_MINUTE - 10, time.monotonic() + 5)
+        await first._reserve(first.limit - 10, time.monotonic() + 5)
         await second._reserve(5, time.monotonic() + 5)
         with pytest.raises(TimeoutError):
             await second._reserve(100, time.monotonic() + 5)
@@ -588,4 +590,4 @@ def test_refused_web_calls_say_why():
 def test_lost_variable_gets_a_hint(tmp_path):
     text, ok = asyncio.run(dispatch(call("run_shell", command="print(rows)"), Fixture(tmp_path),
                                     Contract.parse("Write /app/output/report.json"), time.monotonic() + 20))
-    assert not ok and "NameError" in text and "do not persist" in text
+    assert not ok and "NameError" in text and "is kept between calls" in text
