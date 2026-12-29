@@ -14,7 +14,7 @@ from harbor.models.trajectories.trajectory import Trajectory
 
 from .model import Model, size
 from .tools import (
-    MODULES, Contract, dispatch, inspect_outputs, prepare, read_pdf, view_image, web_action,
+    MAX_PAGES, MODULES, Contract, dispatch, inspect_outputs, prepare, read_pdf, view_image, web_action,
 )
 
 BUDGET = 565  # seconds. The runner stops the agent at 600.
@@ -196,8 +196,8 @@ class TomtitAgent(BaseAgent):
                         "    for table in page['tables']: print(url, len(table), table[:2])\n"
                         "Each row is a list of cell strings. Use it to process complete data even when "
                         "the observation is truncated. web_read can follow a specific visible "
-                        "detail-link path prefix with follow, up to 24 new links per call. "
-                        "Repeat the same follow request until no new links are cached. "
+                        "detail-link path prefix with follow. When a list has many entries, first select the needed "
+                        f"ones from its table with run_shell, then pass up to {MAX_PAGES} of their full URLs to web_read. "
                         "Read linked details in groups, record relevant facts and verify the result. "
                         "Use web_submit only for explicitly requested changes to observed forms. "
                         "Check the object, fields and result before any further change. Never repeat an uncertain POST."

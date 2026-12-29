@@ -31,6 +31,7 @@ VIEW = {"type": "function", "function": {
         "path": {"type": "string"}, "page": {"type": "integer", "minimum": 1}},
         "required": ["path"], "additionalProperties": False},
 }}
+MAX_PAGES = 40  # pages read by one web_read call
 FILES = "/tmp/tomtit-files/"  # attachments downloaded from the task site
 WHEELS = Path(__file__).parent / "wheels"
 TEXTS = (".pdf", ".txt", ".csv", ".xml")
@@ -48,9 +49,11 @@ WEB_READ = {"type": "function", "function": {
     "description": "Read one or more listed local HTML pages with the task session. Follow visible links only. "
                    "Attachments are saved in the task and their path is reported.",
     "parameters": {"type": "object", "properties": {
-        "urls": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 8},
+        "urls": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": MAX_PAGES,
+                 "description": f"Up to {MAX_PAGES} full URLs seen on earlier pages. Pick the ones the task needs."},
         "offset": {"type": "integer", "minimum": 0},
-        "follow": {"type": "string", "description": "Additionally read up to 24 unvisited links from these pages whose path starts with this prefix."}},
+        "follow": {"type": "string", "description": f"Additionally read up to {MAX_PAGES} unread links from these pages whose path starts with this prefix, "
+                                  "in page order. To read chosen links only, list them in urls."}},
         "required": ["urls"], "additionalProperties": False},
 }}
 WEB_SUBMIT = {"type": "function", "function": {
@@ -392,7 +395,7 @@ print(json.dumps([{'url': u, 'links': p.get('links', []), 'file': p.get('file')}
 """
 
 # The session, hidden fields and response headers stay inside the task.
-_WEB = """
+_WEB = _PAGES + """
 import hashlib, json, re, sys, time, urllib.parse as url, urllib.request as http
 start = time.monotonic()
 from bs4 import BeautifulSoup
@@ -509,20 +512,29 @@ def read(addresses):
         else:
             keep(page)
 try:
+    prefix = request.get('follow')
+    remaining = 0
     if 'form' in request:
         keep(submit())
+    elif prefix:
+        # Slow list pages are not parsed again to find their links.
+        cached = load_pages() if request['reuse'] else {}
+        read([a for a in request['urls'] if a not in cached])
+        listed = [link for a in request['urls'] if a in cached for link in cached[a]['links']]
+        listed += [link for page in pages for link in page['links']]
+        seen = set(load_pages())
+        links = [link for link in dict.fromkeys(listed)
+                 if url.urlsplit(link).path.startswith(prefix) and link not in seen]
+        read(links[:request['limit']])
+        remaining = len(links[request['limit']:])
+        if not links and not pages:
+            pages.append({'url': request['urls'][0], 'links': [], 'forms': [], 'text': 'No unread links match follow.'})
     else:
         read(request['urls'])
-    prefix = request.get('follow')
-    if prefix:
-        visited = set(request['visited']) | set(request['urls'])
-        links = dict.fromkeys(link for page in pages for link in page['links']
-                              if url.urlsplit(link).path.startswith(prefix) and link not in visited)
-        read(list(links)[:24])
     if not pages:
         sys.exit('Nothing read')
-    if unread or failed:
-        pages.append({'unread': unread, 'failed': failed})
+    if unread or failed or remaining:
+        pages.append({'unread': unread, 'failed': failed, 'remaining': remaining})
     print(json.dumps(pages, ensure_ascii=False))
 except Exception:
     sys.exit('Web request failed')
@@ -553,7 +565,7 @@ async def web_action(call, environment, web, deadline):
     else:
         urls = args.get("urls")
         if (set(args) - {"urls", "offset", "follow"} or not isinstance(urls, list)
-                or not 1 <= len(urls) <= 8 or not all(isinstance(u, str) and u in web.links for u in urls)):
+                or not 1 <= len(urls) <= MAX_PAGES or not all(isinstance(u, str) and u in web.links for u in urls)):
             raise ValueError("Use a listed link")
         request = {"urls": urls}
         if "follow" in args:
@@ -567,7 +579,8 @@ async def web_action(call, environment, web, deadline):
                 prefix = parts.path
             if not isinstance(prefix, str) or not re.fullmatch(r"/[\w./-]{2,150}", prefix):
                 raise ValueError("Expected a path prefix")
-            request.update(follow=prefix, visited=sorted(web.visited))
+            # After a site change the cached lists may be out of date.
+            request.update(follow=prefix, limit=MAX_PAGES, reuse=not web.submitted)
     offset = args.get("offset", 0)
     if type(offset) is not int or offset < 0:
         raise ValueError("Invalid offset")
@@ -594,7 +607,7 @@ async def web_action(call, environment, web, deadline):
             web.files[page["url"]] = page["file"]
             text = f"Saved as {page['file']}\n" + text
         if len(pages) > 1:
-            text = text[:550]
+            text = text[:max(150, min(550, 7000 // len(pages)))]
         elif not offset and len(text) > 4000:
             text = (text[:1800] + "\n[Full page and tables cached. Inspect them using "
                     "web_pages in run_shell. Use follow for visible detail links.]\n" + text[-500:])
@@ -610,6 +623,8 @@ async def web_action(call, environment, web, deadline):
         chunk += f"\n[Truncated. Read with offset={offset+8000}]"
     if rest.get("unread"):
         chunk += "\n[Out of time. Request these again: " + " ".join(rest["unread"]) + "]"
+    if rest.get("remaining"):
+        chunk += f"\n[{rest['remaining']} more unread links match follow. Repeat the call, or list only the needed URLs.]"
     if rest.get("failed"):
         chunk += "\n[Could not be read: " + " ".join(rest["failed"]) + "]"
     return f"Cached {len(web.visited)} pages in web_pages.\n" + chunk, True

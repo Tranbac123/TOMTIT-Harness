@@ -509,3 +509,39 @@ def test_one_failed_page_keeps_the_others(tmp_path):
     text, ok = asyncio.run(web_action(call("web_read", urls=[SITE + "/gone", SITE + "/a"]), env, web,
                                       time.monotonic() + 20))
     assert ok and "Page A" in text and "Could not be read: " + SITE + "/gone" in text
+
+
+def test_batches_of_observed_links(tmp_path):
+    from tomtit.tools import MAX_PAGES
+    pages = {f"/item/{i}": (0, f"<p>Detail {i}</p>") for i in range(100)}
+    env = Site(tmp_path, {"/list": (0, "".join(f'<a href="/item/{i}">{i}</a>' for i in range(100))), **pages})
+    web = site_contract().web
+    url = SITE + "/list"
+    def read(**args):
+        return asyncio.run(web_action(call("web_read", **args), env, web, time.monotonic() + 50))
+    assert read(urls=[url])[1]
+    chosen = [f"{SITE}/item/{i}" for i in range(50, 50 + MAX_PAGES)]
+    text, ok = read(urls=chosen)
+    assert ok and all(f"Detail {i}" in text for i in range(50, 50 + MAX_PAGES))
+    with pytest.raises(ValueError):
+        read(urls=[f"{SITE}/item/{i}" for i in range(MAX_PAGES + 1)])
+    # follow continues with unread links and does not fetch the cached list again.
+    text, ok = read(urls=[url], follow="/item/")
+    assert ok and "Detail 39" in text and "20 more unread links" in text
+    text, ok = read(urls=[url], follow="/item/")
+    assert ok and "Detail 99" in text and "more unread" not in text
+    assert env.requests.count(url) == 1 and len(env.requests) == 101
+    assert "No unread links" in read(urls=[url], follow="/item/")[0]
+    web.submitted.add("change")
+    read(urls=[url], follow="/item/")
+    assert env.requests.count(url) == 2  # a changed site is read again
+
+
+def test_batch_reports_unread_urls(tmp_path):
+    env = Site(tmp_path, {"/list": (0, '<a href="/a">A</a><a href="/b">B</a><a href="/c">C</a>'),
+                          "/a": (6, "<p>Page A</p>"), "/b": (0, "<p>Page B</p>"), "/c": (0, "<p>Page C</p>")})
+    web = site_contract().web
+    asyncio.run(web_action(call("web_read", urls=[SITE + "/list"]), env, web, time.monotonic() + 20))
+    text, ok = asyncio.run(web_action(call("web_read", urls=[SITE + p for p in ("/a", "/b", "/c")]), env, web,
+                                      time.monotonic() + 15))
+    assert ok and "Page A" in text and f"Request these again: {SITE}/b {SITE}/c" in text
