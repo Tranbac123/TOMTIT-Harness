@@ -67,7 +67,7 @@ def test_scope_needs_a_complete_description():
 
 
 @pytest.mark.parametrize("action, reason", [
-    ({"do": "click", "x": 1280, "y": 5}, "0 to 1279"), ({"do": "click", "x": 5}, "needs y"),
+    ({"do": "click", "x": 1001, "y": 5}, "0 to 1000"), ({"do": "click", "x": 5}, "needs y"),
     ({"do": "tap", "x": 1, "y": 1}, "one of"), ({"do": "key", "key": "F12"}, "not allowed"),
     ({"do": "key", "key": "ctrl+shift+i"}, "not allowed"), ({"do": "key", "key": "ctrl+u"}, "not allowed"),
     ({"do": "key", "key": "Return; ls"}, "one key"), ({"do": "type", "text": "javascript:alert(1)"}, "not allowed"),
@@ -85,10 +85,15 @@ def test_local_driver(tmp_path):
     text, image = screen(actions=[])
     assert image.startswith("data:image/jpeg;base64,") and "only looked" in text and not env.log and not gui.actions
     text, image = screen(actions=[{"do": "click", "x": 10, "y": 20}, {"do": "type", "text": "File: Đã nhận; $(ls)"},
-                                  {"do": "key", "key": "Enter"}, {"do": "scroll", "amount": 3}], zoom=[0, 0, 200, 100])
-    assert image and gui.actions == 4 and "enlarged part" in text
-    assert env.log == [":99 mousemove 10 20", ":99 click 1", ":99 type --delay 20 -- File: Đã nhận; $(ls)",
+                                  {"do": "key", "key": "Enter"}, {"do": "scroll", "amount": 3}], zoom=[0, 0, 500, 250])
+    assert image and gui.actions == 4 and "[0, 0, 500, 250] of the screen, enlarged" in text and "looks the same" in text
+    assert env.log == [":99 mousemove 13 16", ":99 click 1", ":99 type --delay 20 -- File: Đã nhận; $(ls)",
                        ":99 key -- Return", ":99 mousemove 640 400", ":99 click --repeat 3 --delay 30 5"]
+    # Positions refer to the last image, which showed the upper left quarter of the width and height given above.
+    text, image = screen(actions=[{"do": "click", "x": 500, "y": 1000}])
+    assert env.log[-2:] == [":99 mousemove 320 200", ":99 click 1"] and gui.view == (0, 0, 1000, 1000)
+    screen(actions=[{"do": "click", "x": 1000, "y": 1000}])
+    assert env.log[-2] == ":99 mousemove 1279 799"
     (tmp_path / "bin" / "import").write_text("#!/bin/sh\nexit 1\n")
     text, image = screen(actions=[{"do": "click", "x": 1, "y": 1}])
     assert image is None and "after 1 actions" in text and "before repeating" in text
@@ -129,14 +134,14 @@ def test_remote_driver(tmp_path):
     env.__class__ = Remote
     def screen(actions):
         return asyncio.run(screen_action(call("screen", note="n", actions=actions), env, gui, time.monotonic() + 25, execute))
-    text, image = screen([{"do": "double_click", "x": 1, "y": 2}, {"do": "drag", "x": 1, "y": 2, "to_x": 3, "to_y": 4},
+    text, image = screen([{"do": "double_click", "x": 100, "y": 200}, {"do": "drag", "x": 100, "y": 200, "to_x": 300, "to_y": 400},
                           {"do": "type", "text": "Đã nhận"}, {"do": "key", "key": "ctrl+a"},
-                          {"do": "key", "key": "pagedown"}, {"do": "scroll", "x": 5, "y": 6, "amount": -12}])
+                          {"do": "key", "key": "pagedown"}, {"do": "scroll", "x": 50, "y": 50, "amount": -12}])
     assert image and "secret-token" not in text
-    assert received == [{"type": "double_click", "x": 1, "y": 2}, {"type": "drag", "x": 1, "y": 2, "to_x": 3, "to_y": 4},
+    assert received == [{"type": "double_click", "x": 128, "y": 144}, {"type": "drag", "x": 128, "y": 144, "to_x": 384, "to_y": 288},
                         {"type": "type", "text": "Đã nhận"}, {"type": "key", "keys": ["ctrl", "a"]},
-                        {"type": "key", "keys": ["pagedown"]}, {"type": "scroll", "x": 5, "y": 6, "dy": -10},
-                        {"type": "scroll", "x": 5, "y": 6, "dy": -2}]
+                        {"type": "key", "keys": ["pagedown"]}, {"type": "scroll", "x": 64, "y": 36, "dy": -10},
+                        {"type": "scroll", "x": 64, "y": 36, "dy": -2}]
     text, image = screen([{"do": "type", "text": "bad"}])
     assert image is None and "refused action 1" in text and "secret-token" not in text
     server.shutdown()
@@ -185,3 +190,11 @@ def test_screen_task_without_output_file(tmp_path, monkeypatch):
     assert trace["extra"]["status"] == "completed" and not trace["extra"]["outputs_readable"]
     assert trace["extra"]["completion"]["outputs"] == "none required"
     assert "base64" not in json.dumps(trace)
+
+
+def test_a_changed_screen_is_noticed_but_a_text_cursor_is_not():
+    gui = gui_scope(LOCAL)
+    blank = bytes([255]) * 16000
+    assert not gui.same(blank) and gui.same(blank)
+    assert gui.same(bytes([0, 0]) + blank[2:])  # two cells, as a blinking cursor
+    assert not gui.same(bytes(40) + blank[40:])
