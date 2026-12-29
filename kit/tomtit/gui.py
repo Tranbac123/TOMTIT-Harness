@@ -176,14 +176,19 @@ def ask(path, body=None):
         with http.build_opener(http.ProxyHandler({})).open(req, timeout=20) as response:
             return response.read(20000000)
     except urllib.error.HTTPError as error:
-        sys.exit('Screen refused the action: ' + error.read(300).decode('utf-8', 'replace').replace(token, ''))
+        sys.exit(f'Screen refused action {done + 1}: ' + error.read(300).decode('utf-8', 'replace').replace(token, ''))
 def remote(a):
-    # Field names as reported by the address itself when a field is missing.
+    # Field names, key names and the scroll range are those the address itself reported.
     body = {'type': a['do'], **{k: a[k] for k in ('x', 'y', 'to_x', 'to_y', 'text') if k in a}}
     if a['do'] == 'scroll':
-        body['dy'] = a['amount']
+        left = a['amount']
+        while abs(left) > 10:
+            ask('/v1/action', {**body, 'dy': 10 if left > 0 else -10})
+            left -= 10 if left > 0 else -10
+        body['dy'] = left
     elif a['do'] == 'key':
-        body['keys'] = a['key']
+        body['keys'] = [{'Prior': 'pageup', 'Next': 'pagedown', 'Return': 'enter', 'Escape': 'esc'}.get(k, k)
+                        for k in a['key'].split('+')]
     ask('/v1/action', body)
 done = 0
 try:
