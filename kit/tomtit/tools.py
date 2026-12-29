@@ -11,6 +11,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
 from urllib.parse import urlsplit
 
+from .gui import FINISH, SCREEN, Gui, gui_scope
 
 TOOLS = [{"type": "function", "function": {
     "name": "run_shell",
@@ -106,6 +107,7 @@ class Contract:
     outputs: tuple[str, ...]
     web: Web | None = None
     roots: tuple[str, ...] = ()
+    gui: Gui | None = None
 
     @property
     def scope(self):
@@ -114,7 +116,8 @@ class Contract:
 
     @classmethod
     def parse(cls, instruction):
-        web = web_scope(instruction)
+        gui = gui_scope(instruction)
+        web = None if gui else web_scope(instruction)
         paths = dict.fromkeys(re.findall(r"/app/[\w-]+/[\w./-]*", instruction))
         inputs, outputs = [], []
         for path in paths:
@@ -128,12 +131,12 @@ class Contract:
                     outputs.append(path)
             elif path.endswith("/") or PurePosixPath(path).suffix:
                 inputs.append(path)
-        if not outputs:
+        if not outputs and not gui:  # a screen task may keep its answer inside the application
             raise ValueError("No supported explicit output path")
-        return cls(tuple(inputs), tuple(outputs), web)
+        return cls(tuple(inputs), tuple(outputs), web, gui=gui)
 
     def tools(self):
-        tools = []
+        tools = [SCREEN, FINISH] if self.gui else []
         if self.web:
             tools.append(WEB_READ)
             if self.web.writable:
@@ -259,7 +262,7 @@ async def prepare(environment, contract, deadline):
         packages["openpyxl"] = "openpyxl==3.1.5 et-xmlfile==2.0.0"
     if contract.web or any(p.lower().endswith(".pdf") for p in contract.inputs):
         packages["pypdfium2"] = "pypdfium2==4.30.0"
-    if VIEW in contract.tools():
+    if contract.gui or VIEW in contract.tools():
         packages["PIL"] = "pillow==11.3.0"
     if contract.web:
         packages["bs4"] = "beautifulsoup4==4.13.5 soupsieve==2.8 typing-extensions==4.15.0"
