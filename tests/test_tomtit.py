@@ -400,3 +400,192 @@ def test_quota_window_is_shared(monkeypatch):
         with pytest.raises(TimeoutError):
             await second._reserve(100, time.monotonic() + 5)
     asyncio.run(scenario())
+
+
+def test_timed_out_command_is_stopped(tmp_path):
+    from tomtit.tools import execute, inspect_outputs
+    env = Fixture(tmp_path)
+    contract = Contract.parse("Write /app/output/report.json")
+    (tmp_path / "output").mkdir()
+    late = tmp_path / "late"
+    script = f"import time\ntime.sleep(3)\nopen({str(late)!r}, 'w').write('x')"
+    with pytest.raises(TimeoutError):
+        asyncio.run(execute(env, script, [], time.monotonic() + 3.5))
+    time.sleep(2.5)
+    assert not late.exists()  # nothing happens after the caller gave up
+    # A half-written file is reported, so it can never count as verified.
+    slow = call("run_shell", command="f = open('/app/output/report.json', 'w')\nf.write('{\"a\": ')\nf.flush()\n"
+                                     "while True: pass")
+    text, ok = asyncio.run(dispatch(slow, env, contract, time.monotonic() + 5.5))
+    assert not ok and "only part of its files" in text
+    assert asyncio.run(inspect_outputs(env, contract, time.monotonic() + 9)) == {"/app/output/report.json": "unreadable"}
+
+
+def test_environment_timeout_and_uncertain_submission():
+    from tomtit.tools import execute
+    async def expired(**kwargs):
+        raise RuntimeError("Command timed out after 1 seconds")
+    env = SimpleNamespace(exec=expired)
+    with pytest.raises(TimeoutError):
+        asyncio.run(execute(env, "", [], time.monotonic() + 5))
+    url = "http://shop.local:8080/home"
+    web = Contract.parse(f"Hãy xử lý {url} with /app/.session and write /app/output/report.json").web
+    web.forms.append([url, 0, url + "/change", {"id": ""}])
+    submit = call("web_submit", form=1, fields={"id": "123"})
+    text, ok = asyncio.run(web_action(submit, env, web, time.monotonic() + 5))
+    assert not ok and "outcome unknown" in text
+    with pytest.raises(ValueError):  # never sent twice
+        asyncio.run(web_action(submit, env, web, time.monotonic() + 5))
+
+
+class Site(Fixture):
+    """Runs the web script in a real process against synthetic pages: path -> (seconds, html)."""
+
+    def __init__(self, root, pages):
+        super().__init__(root)
+        self.pages = pages
+        (root / ".session").write_text("session=synthetic-value")
+
+    async def exec(self, command, cwd, timeout_sec):
+        stub = ("class Stub:\n"
+                "    def open(self, req, timeout):\n"
+                "        from io import BytesIO\n"
+                "        from email.message import Message\n"
+                f"        delay, html = json.loads(Path({str(self.root / 'site.json')!r}).read_text())[url.urlsplit(req.full_url).path]\n"
+                "        time.sleep(delay)\n"
+                "        response = BytesIO(html.encode()); response.headers = Message()\n"
+                "        response.headers['Content-Type'] = 'text/html'; response.geturl = lambda: req.full_url\n"
+                f"        open({str(self.root / 'requests')!r}, 'a').write(req.full_url + '\\n')\n"
+                "        return response\n"
+                "opener = Stub()\n")
+        (self.root / "site.json").write_text(json.dumps(self.pages))
+        command = shlex.join(a.replace("opener = http.build_opener(http.ProxyHandler({}), Redirect)\n", stub)
+                             .replace("/tmp/tomtit-pages.json", str(self.root / "pages.json"))
+                             for a in shlex.split(command))
+        return await super().exec(command, cwd, timeout_sec)
+
+    @property
+    def requests(self):
+        path = self.root / "requests"
+        return path.read_text().split() if path.exists() else []
+
+
+SITE = "http://shop.local:8080"
+
+
+def site_contract():
+    return Contract.parse(f"Read {SITE}/list with /app/.session and write /app/output/report.json")
+
+
+def test_links_survive_a_timeout(tmp_path):
+    rows = "".join(f'<tr><td><a href="/item/{i}">Item {i}</a></td><td>{i * 10}</td></tr>' for i in range(5000))
+    env = Site(tmp_path, {"/list": (0, f"<table>{rows}</table><a href='http://other.local/x'>Out</a>"),
+                          "/slow": (30, "Never"), "/item/4321": (0, "<p>Detail 4321</p>")})
+    contract = site_contract()
+    web = contract.web
+    web.links.add(SITE + "/slow")
+    text, ok = asyncio.run(web_action(call("web_read", urls=[SITE + "/list", SITE + "/slow"]), env, web,
+                                      time.monotonic() + 9.5))
+    assert "Timed out" in text
+    assert ok and "Not read in this call: " + SITE + "/slow" in text
+    # Observed links stay usable, others stay blocked.
+    text, ok = asyncio.run(web_action(call("web_read", urls=[SITE + "/item/4321"]), env, web, time.monotonic() + 20))
+    assert ok and "Detail 4321" in text
+    for unseen in (SITE + "/item/5000", SITE + "/admin", "http://other.local/x"):
+        with pytest.raises(ValueError):
+            asyncio.run(web_action(call("web_read", urls=[unseen]), env, web, time.monotonic() + 20))
+    # The whole table is available to scripts, and scripts cannot change the cache.
+    count = call("run_shell", command=f"print(len(web_pages['{SITE}/list']['tables'][0]))")
+    text, ok = asyncio.run(dispatch(count, env, contract, time.monotonic() + 20))
+    assert ok and "5000" in text
+    forge = call("run_shell", command=f"open('{tmp_path}/pages.json', 'a').write('x')")
+    assert not asyncio.run(dispatch(forge, env, contract, time.monotonic() + 20))[1]
+
+
+def test_one_failed_page_keeps_the_others(tmp_path):
+    env = Site(tmp_path, {"/list": (0, '<a href="/a">A</a><a href="/gone">Gone</a>'), "/a": (0, "<p>Page A</p>")})
+    web = site_contract().web
+    asyncio.run(web_action(call("web_read", urls=[SITE + "/list"]), env, web, time.monotonic() + 20))
+    text, ok = asyncio.run(web_action(call("web_read", urls=[SITE + "/gone", SITE + "/a"]), env, web,
+                                      time.monotonic() + 20))
+    assert ok and "Page A" in text and "Could not be read: " + SITE + "/gone" in text
+
+
+def test_batches_of_observed_links(tmp_path):
+    from tomtit.tools import MAX_PAGES
+    pages = {f"/item/{i}": (0, f"<p>Detail {i}</p>") for i in range(100)}
+    env = Site(tmp_path, {"/list": (0, "".join(f'<a href="/item/{i}">{i}</a>' for i in range(100))), **pages})
+    web = site_contract().web
+    url = SITE + "/list"
+    def read(**args):
+        return asyncio.run(web_action(call("web_read", **args), env, web, time.monotonic() + 50))
+    assert read(urls=[url])[1]
+    chosen = [f"{SITE}/item/{i}" for i in range(50, 50 + MAX_PAGES)]
+    text, ok = read(urls=chosen)
+    assert ok and all(f"Detail {i}" in text for i in range(50, 50 + MAX_PAGES))
+    with pytest.raises(ValueError):
+        read(urls=[f"{SITE}/item/{i}" for i in range(MAX_PAGES + 1)])
+    # follow continues with unread links and does not fetch the cached list again.
+    text, ok = read(urls=[url], follow="/item/")
+    assert ok and "Detail 39" in text and "20 more unread links" in text
+    text, ok = read(urls=[url], follow="/item/")
+    assert ok and "Detail 99" in text and "more unread" not in text
+    assert env.requests.count(url) == 1 and len(env.requests) == 101
+    assert "No unread links" in read(urls=[url], follow="/item/")[0]
+    web.submitted.add("change")
+    read(urls=[url], follow="/item/")
+    assert env.requests.count(url) == 2  # a changed site is read again
+
+
+def test_batch_reports_unread_urls(tmp_path):
+    env = Site(tmp_path, {"/list": (0, '<a href="/a">A</a><a href="/b">B</a><a href="/c">C</a>'),
+                          "/a": (6, "<p>Page A</p>"), "/b": (0, "<p>Page B</p>"), "/c": (0, "<p>Page C</p>")})
+    web = site_contract().web
+    asyncio.run(web_action(call("web_read", urls=[SITE + "/list"]), env, web, time.monotonic() + 20))
+    text, ok = asyncio.run(web_action(call("web_read", urls=[SITE + p for p in ("/a", "/b", "/c")]), env, web,
+                                      time.monotonic() + 15))
+    assert ok and "Page A" in text and f"Request these again: {SITE}/b {SITE}/c" in text
+
+
+def refusal(run):
+    from tomtit.agent import _reason
+    with pytest.raises((ValueError, SyntaxError)) as error:
+        run()
+    return _reason(error.value)
+
+
+def test_refused_scripts_say_why():
+    from tomtit.tools import validate
+    def reason(command):
+        return refusal(lambda: validate(json.dumps({"command": command})))
+    assert "only comments" in reason("# I will read the page next")
+    assert "Import not available: requests" in reason("import requests\nrequests.get('x')")
+    assert "getattr is not available" in reason("getattr(x, 'y')")
+    assert "line 2" in reason("x = 1\nif x print(x)")
+    assert "no effect" in reason("42")
+    assert "12000" in reason("x = 1\n" * 3000)
+    assert "not valid JSON" in refusal(lambda: validate('{"command": '))
+
+
+def test_refused_web_calls_say_why():
+    contract = Contract.parse(f"Hãy xử lý {SITE}/list with /app/.session and write /app/output/report.json")
+    web = contract.web
+    def reason(name, **args):
+        return refusal(lambda: asyncio.run(web_action(call(name, **args), None, web, time.monotonic() + 9)))
+    shape = reason("web_read", urls=f'["{SITE}/list"], follow="/item/"')
+    assert "JSON array" in shape and "separate arguments" in shape
+    assert "1 to 40 URLs per call, not 41" in reason("web_read", urls=[SITE + "/list"] * 41)
+    unseen = reason("web_read", urls=[SITE + "/list", SITE + "/other"])
+    assert "1 of 2" in unseen and SITE + "/other" in unseen
+    assert "No form 1" in reason("web_submit", form=1, fields={})
+    web.forms.append([SITE + "/list", 0, SITE + "/save", {"code": "", "note": ""}])
+    assert "no field price" in reason("web_submit", form=1, fields={"price": "1"})
+    assert "must be strings: code" in reason("web_submit", form=1, fields={"code": ["1"]})
+    web.writable = False
+    assert "does not allow changes" in reason("web_submit", form=1, fields={"code": "1"})
+
+
+def test_lost_variable_gets_a_hint(tmp_path):
+    text, ok = asyncio.run(dispatch(call("run_shell", command="print(rows)"), Fixture(tmp_path),
+                                    Contract.parse("Write /app/output/report.json"), time.monotonic() + 20))
+    assert not ok and "NameError" in text and "do not persist" in text
