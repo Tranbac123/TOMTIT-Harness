@@ -31,10 +31,10 @@ class Fixture:
         params = [a.replace("/app/", str(self.root) + "/").replace("/tmp/tomtit-deps", self.deps)
                   .replace("/tmp/tomtit-variables", str(self.root / "variables"))
                   for a in argv[1:]]
-        proc = await asyncio.create_subprocess_exec(sys.executable, *params, stdout=-1, stderr=-1)
-        out, err = await proc.communicate()
+        proc = await asyncio.create_subprocess_exec(sys.executable, *params, stdout=-1, stderr=-2)
+        out, _ = await proc.communicate()  # like the real environment, which returns errors inside stdout
         return SimpleNamespace(return_code=proc.returncode, stdout=out.decode().replace(
-            str(self.root) + "/", "/app/"), stderr=err.decode())
+            str(self.root) + "/", "/app/"), stderr=None)
 
 
 def call(name, **args):

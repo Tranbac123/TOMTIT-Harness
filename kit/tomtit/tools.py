@@ -306,7 +306,7 @@ async def prepare(environment, contract, deadline):
             cwd="/app", timeout_sec=limit,
         )
     if result.return_code:
-        error = (result.stderr or "").lower()
+        error = ((result.stdout or "") + (result.stderr or "")).lower()
         reason = next((s for s in ("no module named pip", "certificate", "timed out",
                                   "network", "no matching distribution") if s in error), "pip error")
         raise RuntimeError(f"Task dependency unavailable ({reason})")
@@ -399,7 +399,7 @@ async def read_pdf(call, environment, contract, deadline):
         return "Not an input file. Use an exact path from input_files or a full observed attachment URL.", False
     result = await execute(environment, _READ, [path], deadline)
     if result.return_code:
-        reason = ((result.stderr or "").strip().splitlines() or ["unknown error"])[-1][:200]
+        reason = (((result.stdout or "") + (result.stderr or "")).strip().splitlines() or ["unknown error"])[-1][:200]
         return f"The document could not be read: {reason}", False
     document = json.loads(result.stdout)
     text, notes = document["text"].strip(), document["notes"]
@@ -701,10 +701,12 @@ async def web_action(call, environment, web, deadline, required=()):
         if not posting:
             return await recover(environment, web, request["urls"], deadline)
         result = None
-    if posting and result and result.return_code and "UNSEEN " in (result.stderr or ""):
+    # The environment may return the message of a stopped script in either stream.
+    message = (result.stdout or "") + (getattr(result, "stderr", None) or "") if result else ""
+    if posting and result and result.return_code and "UNSEEN " in message:
         web.submitted.discard(signature)
         web.questioned.add(signature)
-        raise ValueError(f"Not sent yet: {result.stderr.split('UNSEEN ', 1)[1].strip()[:300]} does not appear on any page "
+        raise ValueError(f"Not sent yet: {message.split('UNSEEN ', 1)[1].strip()[:300]} does not appear on any page "
                          "read so far. Correct it. If it comes from a document, send the same call again.")
     if result is None or result.return_code:
         return ("POST outcome unknown. Re-read the page before any further action." if posting
