@@ -11,7 +11,9 @@ from openai import (
 
 # Documented team quota for V Swift is 66,700 tokens/minute and 20 requests/minute
 # for the key. Trials of one batch run in one process, so they share this window.
-TOKENS_PER_MINUTE = int(os.environ.get("TOMTIT_TPM", "60000"))
+# Documented tokens per minute of each model, less a margin for estimates that turn out low.
+LIMITS = {"v-flash": 74000, "v-swift": 61000, "v-pro": 49000}
+TOKENS_PER_MINUTE = int(os.environ.get("TOMTIT_TPM", "0"))  # overrides the documented limit
 REQUESTS_PER_MINUTE = int(os.environ.get("TOMTIT_RPM", "18"))
 MAX_TOKENS = 8192
 WAITS = (2, 10, 20)
@@ -44,15 +46,18 @@ class Model:
             max_retries=0, timeout=120,
         )
         self.ratio = 0.4  # tokens per character, corrected by reported usage
+        self.reply = 1200  # tokens per reply, corrected by reported usage
+        self.limit = TOKENS_PER_MINUTE or LIMITS.get(self.name.rsplit("/", 1)[-1], 49000)
 
     async def _reserve(self, estimate, deadline):
-        estimate = min(estimate, TOKENS_PER_MINUTE)
+        """Book the tokens before sending, so requests in flight count towards the limit as well."""
+        estimate = min(estimate, self.limit)
         while True:
             now = time.monotonic()
             while self.window and self.window[0][0] + 60 <= now:
                 self.window.popleft()
             if (len(self.window) < REQUESTS_PER_MINUTE
-                    and sum(n for _, n in self.window) + estimate <= TOKENS_PER_MINUTE):
+                    and sum(n for _, n in self.window) + estimate <= self.limit):
                 slot = [now, estimate]
                 self.window.append(slot)
                 return slot
@@ -65,7 +70,7 @@ class Model:
         chars = size(messages) + len(str(tools or ""))
         images = 3200 * sum(isinstance(m.get("content"), list) for m in messages)
         for attempt in range(len(WAITS) + 1):
-            slot = await self._reserve(int(chars * self.ratio) + images + 1200, deadline)
+            slot = await self._reserve(int(chars * self.ratio) + images + self.reply, deadline)
             timeout = min(120, deadline - time.monotonic())
             if timeout <= 0:
                 raise TimeoutError("Model deadline reached")
@@ -79,6 +84,9 @@ class Model:
                     )
                 if response.usage:
                     slot[1] = response.usage.total_tokens
+                    # Follow long replies at once and short ones slowly.
+                    self.reply = max(1200, response.usage.completion_tokens,
+                                     int(0.7 * self.reply + 0.3 * response.usage.completion_tokens))
                     if not images and chars > 2000:
                         self.ratio = min(0.7, max(0.2, response.usage.prompt_tokens / chars))
                 return response

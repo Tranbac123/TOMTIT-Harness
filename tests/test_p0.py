@@ -55,7 +55,7 @@ class Synthetic:
         assert cwd=="/app" and 0<timeout_sec<=30
         parts=shlex.split(command)
         assert parts[:4]==["python3","-I","-B","-c"]
-        parts=[s.replace("/app/",str(self.root)+"/") for s in parts[1:]]
+        parts=[s.replace("/app/",str(self.root)+"/").replace("/tmp/tomtit-",str(self.root)+"/tomtit-") for s in parts[1:]]
         p=await asyncio.create_subprocess_exec(sys.executable,*parts,stdout=-1,stderr=-1)
         out,err=await p.communicate()
         return NS(return_code=p.returncode,stdout=out.decode(),stderr=err.decode())
