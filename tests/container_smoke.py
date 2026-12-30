@@ -24,7 +24,7 @@ class Gateway(BaseHTTPRequestHandler):
         if len(seen) > 1:
             message = {"role": "assistant", "content": "Done."}
         data = json.dumps({"id": f"r{len(seen)}", "object": "chat.completion", "created": 1, "model": body["model"],
-                           "choices": [{"index": 0, "finish_reason": "stop", "message": message}],
+                           "choices": [{"index": 0, "finish_reason": "tool_calls" if message.get("tool_calls") else "stop", "message": message}],
                            "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}}).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
