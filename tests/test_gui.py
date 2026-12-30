@@ -31,8 +31,12 @@ class Desk:
         self.root = root
         bin_ = root / "bin"
         bin_.mkdir()
-        Image.new("RGB", (1280, 800), "white").save(root / "shot.png")
-        for name, body in {"xdotool": f'echo "$DISPLAY $*" >> {root}/log', "import": f"cat {root}/shot.png"}.items():
+        shot = Image.new("RGB", (1280, 800), "white")
+        shot.save(root / "shot.png")
+        shot.paste("black", (8, 8, 20, 16))  # typed text shows as a small change
+        shot.save(root / "typed.png")
+        look = f"n=$(grep -c ' type ' {root}/log 2>/dev/null); [ $((${{n:-0}} % 2)) = 1 ] && cat {root}/typed.png || cat {root}/shot.png"
+        for name, body in {"xdotool": f'echo "$DISPLAY $*" >> {root}/log', "import": look}.items():
             (bin_ / name).write_text("#!/bin/sh\n" + body + "\n")
             (bin_ / name).chmod(0o755)
 
@@ -120,6 +124,7 @@ def test_remote_driver(tmp_path):
     import threading
     from http.server import BaseHTTPRequestHandler, HTTPServer
     received, shot = [], (Desk(tmp_path).root / "shot.png").read_bytes()
+    typed = (tmp_path / "typed.png").read_bytes()
     class Handler(BaseHTTPRequestHandler):
         def reply(self, status, body):
             self.send_response(status)
@@ -127,7 +132,7 @@ def test_remote_driver(tmp_path):
             self.wfile.write(body)
         def do_GET(self):
             assert self.path == "/v1/screenshot" and self.headers["Authorization"] == "Bearer secret-token"
-            self.reply(200, shot)
+            self.reply(200, typed if sum(b["type"] == "type" for b in received) % 2 else shot)
         def do_POST(self):
             assert self.path == "/v1/action" and self.headers["Authorization"] == "Bearer secret-token"
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
@@ -150,14 +155,22 @@ def test_remote_driver(tmp_path):
     env.__class__ = Remote
     def screen(actions):
         return asyncio.run(screen_action(call("screen", note="n", actions=actions), env, gui, time.monotonic() + 25, execute))
-    text, image = screen([{"do": "double_click", "x": 100, "y": 200}, {"do": "drag", "x": 100, "y": 200, "to_x": 300, "to_y": 400},
+    text, image = screen([{"do": "drag", "x": 100, "y": 200, "to_x": 300, "to_y": 400}, {"do": "double_click", "x": 100, "y": 200},
                           {"do": "type", "text": "Đã nhận"}, {"do": "key", "key": "ctrl+a"},
                           {"do": "key", "key": "pagedown"}, {"do": "scroll", "x": 50, "y": 50, "amount": -12}])
     assert image and "secret-token" not in text
-    assert received == [{"type": "double_click", "x": 128, "y": 144}, {"type": "drag", "x": 128, "y": 144, "to_x": 384, "to_y": 288},
+    assert received == [{"type": "drag", "x": 128, "y": 144, "to_x": 384, "to_y": 288}, {"type": "double_click", "x": 128, "y": 144},
                         {"type": "type", "text": "Đã nhận"}, {"type": "key", "keys": ["ctrl", "a"]},
                         {"type": "key", "keys": ["pagedown"]}, {"type": "scroll", "x": 64, "y": 36, "dy": -10},
                         {"type": "scroll", "x": 64, "y": 36, "dy": -2}]
+    received.clear()
+    async def ask(messages, tools, target):
+        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(tool_calls=[SimpleNamespace(
+            function=SimpleNamespace(arguments='{"visible": true, "x": 500, "y": 500}'))]))])
+    act = call("screen", note="n", actions=[{"do": "type", "target": "field Code", "text": "A-1", "replace": True}])
+    text, image = asyncio.run(screen_action(act, env, gui, time.monotonic() + 25, execute, ask=ask))
+    assert received == [{"type": "click", "x": 640, "y": 400}, {"type": "key", "keys": ["ctrl", "a"]}, {"type": "type", "text": "A-1"}]
+    assert "type 'field Code' at 500,500 'A-1'" in text and "changed nothing" not in text
     text, image = screen([{"do": "type", "text": "bad"}])
     assert image is None and "refused action 1" in text and "secret-token" not in text
     server.shutdown()
@@ -250,3 +263,32 @@ def test_a_target_is_not_searched_on_an_outdated_image():
     for first in (field, {"do": "scroll", "amount": 3}, {"do": "key", "key": "Return"}):
         with pytest.raises(ValueError, match="Nothing was done"):
             steps(first, {"do": "click", "target": "option TC"})
+
+
+def test_text_that_goes_nowhere_stops_the_step(tmp_path):
+    """A code was typed without a selected field and "reject" was clicked anyway."""
+    env, gui = Desk(tmp_path), gui_scope(LOCAL)
+    def screen(*actions):
+        return asyncio.run(screen_action(call("screen", note="n", actions=list(actions)), env, gui, time.monotonic() + 25, execute))
+    text, reject = {"do": "type", "text": "CODE"}, {"do": "click", "x": 500, "y": 900}
+    screen({"do": "scroll", "amount": 5})
+    with pytest.raises(ValueError, match="No field is selected"):
+        screen(text, reject)
+    screen({"do": "click", "x": 10, "y": 10})
+    assert screen(text)[1]  # the field was clicked in the step before
+    for name in ("typed", "shot"):  # from now on the screen never changes
+        Image.new("RGB", (1280, 800), "white").save(tmp_path / f"{name}.png")
+    answer, image = screen({"do": "click", "x": 10, "y": 10}, {"do": "wait", "seconds": 0.1}, text, reject)
+    assert image and "changed nothing on the screen. Not done: click at 500,900" in answer
+    assert env.log[-1].endswith("type --delay 20 -- CODE") and "click at 500,900" not in answer.split("typed text")[0]
+    with pytest.raises(ValueError, match="No field is selected"):
+        screen(text)
+    # A blinking cursor is no change, a character is.
+    for width, stops in ((2, True), (9, False)):
+        shot = Image.new("RGB", (1280, 800), "white")
+        shot.paste("black", (100, 100, 100 + width, 116))
+        shot.save(tmp_path / ("typed.png" if sum(" type " in line for line in env.log) % 2 == 0 else "shot.png"))
+        answer, _ = screen({"do": "click", "x": 10, "y": 10}, text, reject)
+        assert ("changed nothing" in answer) == stops
+        for name in ("typed", "shot"):
+            Image.new("RGB", (1280, 800), "white").save(tmp_path / f"{name}.png")
