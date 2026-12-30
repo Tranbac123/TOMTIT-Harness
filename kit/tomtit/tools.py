@@ -849,6 +849,7 @@ async def web_action(call, environment, web, deadline, required=()):
     chunk = text[offset:offset+8000]
     if len(text) > offset+8000:
         chunk += f"\n[Truncated. Read with offset={offset+8000}]"
+    chunk += unopened(web, pages)
     if rest.get("unread"):
         chunk += "\n[Out of time. Request these again: " + " ".join(rest["unread"]) + "]"
     if rest.get("remaining"):
@@ -861,6 +862,15 @@ async def web_action(call, environment, web, deadline, required=()):
         chunk += (f"\n[The site shows form {web.pending} to confirm this submission, so it is probably not saved yet. Compare the "
                   f"values above with the task. If they are right, submit form {web.pending} once, then read the record again.]")
     return f"Cached {len(web.visited)} pages in web_pages.\n" + chunk, True
+
+
+def unopened(web, pages):
+    """Linked files of these pages that were not opened. A shortened page does not show its links."""
+    files = [u for p in pages for u in p["links"] if u not in web.files and u.split("#")[0] not in web.files
+             and re.search(r"\.(pdf|png|jpe?g|webp|xlsx|csv|txt|xml|docx|zip|json)$", unquote(u.split("#")[0]), re.I)]
+    files = list(dict.fromkeys(files))
+    return (f"\n[Linked files not opened yet, read them with web_read if the task needs them: {' '.join(files[:15])}"
+            + (f" and {len(files) - 15} more" if len(files) > 15 else "") + "]") if files else ""
 
 
 def rendered(web, address):
@@ -917,7 +927,7 @@ async def read_rendered(args, environment, web, urls, left, deadline):
     if not pages:
         return "Could not be read: " + " ".join(answer["failed"]), False
     text = "\n".join(p["url"] + "\n" + (shorten(p) if len(pages) == 1 else p["text"][:max(150, min(550, 7000 // len(pages)))])
-                     for p in pages) + note
+                     for p in pages) + note + unopened(web, pages)
     if len(pages) == 1 and any(c for c in pages[0]["controls"]):
         text += "\n[Numbered controls can be used with web_page.]"
     for name, urls in (("Request these again", answer["unread"] + plain), ("Could not be read", answer["failed"])):
@@ -1194,6 +1204,9 @@ async def dispatch(call, environment, contract, deadline, blocks=None):
     if result.return_code and "NameError: name" in output:
         output += ("\nOnly plain data such as lists, dicts, text, numbers and dates is kept between calls. Functions are "
                    "not. Define it here, or use a block kept with save_as.")
+    if result.return_code and "PermissionError: Path outside" in output and ".session" in code:
+        output += ("\nThe session file is not needed. web_read opens the pages of the site with it, starting at "
+                   f"{contract.web.start}." if contract.web else "")
     if len(output) > 5000:
         output = output[:3000] + "\n[truncated]\n" + output[-1900:]
     if result.return_code == 0 and "save_as" in options:

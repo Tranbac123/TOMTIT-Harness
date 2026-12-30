@@ -162,3 +162,18 @@ def test_attachments_keep_name_type_and_bytes(shop, tmp_path):
         assert (tmp_path / "tt-files" / name).read_bytes() == Shop.files[path][0]
     from tomtit.tools import observed_attachment
     assert observed_attachment(shop.contract, "/app/files/DN-2.xlsx") == SITE + "/get?name=DN-2.xlsx"
+
+
+def test_linked_files_are_named_until_they_are_opened(shop):
+    Shop.files = {"/d/list.csv": (b"a,b\n", "text/csv", {}), "/get?name=DN-1.pdf": (b"x", "text/plain", {})}
+    text, _ = shop("web_read", urls=[SITE + "/list"])
+    assert f"not opened yet, read them with web_read if the task needs them: {SITE}/d/list.csv {SITE}/get?name=DN-1.pdf]" in text
+    shop("web_read", urls=[SITE + "/d/list.csv"])
+    text, _ = shop("web_read", urls=[SITE + "/list", SITE + "/item?id=A"])
+    assert f"needs them: {SITE}/get?name=DN-1.pdf]" in text
+
+
+def test_reading_the_session_file_points_to_the_right_tool(shop):
+    script = call("run_shell", command="print(open('/app/.session').read())")
+    text, ok = asyncio.run(dispatch(script, shop.env, shop.contract, time.monotonic() + 20))
+    assert not ok and "web_read opens the pages" in text and f"starting at {SITE}/list" in text and "synthetic" not in text
