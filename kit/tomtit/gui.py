@@ -30,11 +30,12 @@ SCREEN = {"type": "function", "function": {
                                                   "removed, notes stay."},
         "actions": {"type": "array", "maxItems": LIMITS["actions"], "items": {"type": "object", "properties": {
             "do": {"type": "string", "enum": ["click", "double_click", "drag", "type", "key", "scroll", "wait"]},
-            "target": {"type": "string", "description": "click, double_click, drag and optionally scroll: the one thing "
-                       "meant, with its visible text and its place, such as: button \"Save\" below the form, or: "
-                       "status dropdown in the row of A-102"},
+            "target": {"type": "string", "description": "click, double_click, drag, type and optionally scroll: the one "
+                       "thing meant, with its visible text and its place, such as: button \"Save\" below the form, or: "
+                       "status dropdown in the row of A-102. For type it is the field to fill, which is clicked first"},
             "to_target": {"type": "string", "description": "drag only: where to drop"},
             "text": {"type": "string", "description": "type only"},
+            "replace": {"type": "boolean", "description": "type only: replace what the field already holds"},
             "key": {"type": "string", "description": "key only, such as Return, Tab, Escape, Next or ctrl+a"},
             "amount": {"type": "integer", "description": "scroll only: wheel steps, positive is down"},
             "seconds": {"type": "number", "description": "wait only"}}, "required": ["do"]}},
@@ -69,6 +70,7 @@ something, look before the next click. Zoom into small text and stamps before de
 Scroll or page through every list and document until you have seen its end. Before an action that cannot be
 undone, check on the screen that the right record is open and that the rule applies to it, and do that action
 alone in its step. If a step had no visible effect, look again before repeating it.
+To fill a field, use type with the field as its target, then check on the image that the text is in it before you save.
 Record every fact you need in note. Use run_shell for arithmetic and for output files.
 Call finish when everything is saved."""
 
@@ -86,6 +88,7 @@ class Gui:
     actions: int = 0  # accepted mouse and keyboard actions
     image: str = ""  # the last image shown to the model
     view: tuple = (0, 0, 1000, 1000)  # part of the screen in the last image, 0 to 1000
+    focused: bool = False  # the last action put the cursor somewhere, so text can follow
     thumb: bytes = b""  # small copy of the last full screen, to notice steps without effect
 
     def pixel(self, x, y):
@@ -132,6 +135,11 @@ def plan(arguments, gui):
         if do not in needs:
             raise ValueError(f"Each action needs do, one of {', '.join(needs)}.")
         action, names = {"do": do}, needs[do].split()
+        if do == "type":
+            if item.get("target") is not None:
+                names = ["x", "y", "text"]
+            if item.get("replace") is True:
+                action["replace"] = True
         for name, x, y in (("target", "x", "y"), ("to_target", "to_x", "to_y")):
             if x in names and item.get(name) is not None:
                 if not isinstance(item[name], str) or not 1 <= len(item[name].strip()) <= 300:
@@ -169,6 +177,10 @@ def plan(arguments, gui):
             elif not isinstance(value, (int, float)) or isinstance(value, bool) or not 0 < value <= LIMITS["seconds"]:
                 raise ValueError(f"wait needs seconds up to {LIMITS['seconds']}.")
             action[name] = value
+        before = [a["do"] for a in actions if a["do"] != "wait"][-1:]
+        if do == "type" and "target" not in action and not (
+                before[0] in ("click", "double_click", "type", "key") if before else gui.focused):
+            raise ValueError("Nothing was done. No field is selected for the text. Name the field in target of type.")
         actions.append(action)
     if zoom is not None:
         if (not isinstance(zoom, list) or len(zoom) != 4 or not all(_whole(v) for v in zoom)
@@ -182,7 +194,7 @@ def plan(arguments, gui):
 # Runs inside the task. The token of the remote driver is read here and never printed.
 _SCREEN = """
 import base64, io, json, os, subprocess, time, urllib.error, urllib.request as http
-from PIL import Image
+from PIL import Image, ImageChops
 request = json.loads(sys.argv[1])
 def xdo(*args):
     subprocess.run(['xdotool', *map(str, args)], check=True, timeout=25, stdout=subprocess.DEVNULL,
@@ -201,11 +213,31 @@ def local(a):
         xdo('mousemove', a['to_x'], a['to_y']); time.sleep(0.1)
         xdo('mouseup', 1)
     elif do == 'type':
-        xdo('type', '--delay', 20, '--', a['text'])
+        if 'x' in a:
+            xdo('click', 1)
+            time.sleep(0.2)
+        if a.get('replace'):
+            xdo('key', '--', 'ctrl+a')
+        typed(lambda: xdo('type', '--delay', 20, '--', a['text']))
     elif do == 'key':
         xdo('key', '--', a['key'])
     elif do == 'scroll':
         xdo('click', '--repeat', abs(a['amount']), '--delay', 30, 5 if a['amount'] > 0 else 4)
+def grab():
+    if request['origin']:
+        shot = ask('/v1/screenshot')
+    else:
+        shot = subprocess.run(['import', '-window', 'root', 'png:-'], check=True, timeout=15, capture_output=True,
+                              env={**os.environ, 'DISPLAY': request['display']}).stdout
+    return Image.open(io.BytesIO(shot)).convert('RGB')
+def typed(enter):
+    # Text that went nowhere must not be followed by a click on save. A blinking cursor is no change.
+    global unseen
+    before = grab()
+    enter()
+    time.sleep(0.3)
+    box = ImageChops.difference(before, grab()).convert('L').point(lambda v: 255 if v > 24 else 0).getbbox()
+    unseen = not box or box[2] - box[0] <= 3
 def ask(path, body=None):
     token = open('/app/.gui_token').read().strip()
     headers = {'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json'}
@@ -218,6 +250,13 @@ def ask(path, body=None):
 def remote(a):
     # Field names, key names and the scroll range are those the address itself reported.
     body = {'type': a['do'], **{k: a[k] for k in ('x', 'y', 'to_x', 'to_y', 'text') if k in a}}
+    if a['do'] == 'type':
+        if 'x' in a:
+            ask('/v1/action', {'type': 'click', 'x': body.pop('x'), 'y': body.pop('y')})
+            time.sleep(0.2)
+        if a.get('replace'):
+            ask('/v1/action', {'type': 'key', 'keys': ['ctrl', 'a']})
+        return typed(lambda: ask('/v1/action', body))
     if a['do'] == 'scroll':
         left = a['amount']
         while abs(left) > 10:
@@ -228,7 +267,7 @@ def remote(a):
         body['keys'] = [{'Prior': 'pageup', 'Next': 'pagedown', 'Return': 'enter', 'Escape': 'esc'}.get(k, k)
                         for k in a['key'].split('+')]
     ask('/v1/action', body)
-done = 0
+done, unseen = 0, False
 try:
     for a in request['actions']:
         if a['do'] == 'wait':
@@ -237,14 +276,11 @@ try:
             (remote if request['origin'] else local)(a)
             done += 1
             time.sleep(0.15)
+            if unseen:
+                break
     if done:
         time.sleep(0.7)
-    if request['origin']:
-        shot = ask('/v1/screenshot')
-    else:
-        shot = subprocess.run(['import', '-window', 'root', 'png:-'], check=True, timeout=15, capture_output=True,
-                              env={**os.environ, 'DISPLAY': request['display']}).stdout
-    image = Image.open(io.BytesIO(shot)).convert('RGB')
+    image = grab()
 except SystemExit:
     raise
 except Exception as error:
@@ -257,7 +293,7 @@ if request['zoom']:
     image = image.resize((round(image.width * scale), round(image.height * scale)), Image.LANCZOS)
 out = io.BytesIO()
 image.save(out, 'JPEG', quality=92)
-print(json.dumps({'size': size, 'thumb': thumb, 'image': base64.b64encode(out.getvalue()).decode('ascii')}))
+print(json.dumps({'done': done, 'unseen': unseen, 'size': size, 'thumb': thumb, 'image': base64.b64encode(out.getvalue()).decode('ascii')}))
 """
 
 
@@ -325,8 +361,22 @@ async def screen_action(call, environment, gui, deadline, execute, required=(), 
     shot = json.loads(result.stdout)
     gui.width, gui.height = shot["size"]
     gui.view = tuple(zoom) if zoom else (0, 0, 1000, 1000)
+    acted = [a for a in actions if a["do"] != "wait"]
+    if shot["unseen"]:
+        # Only what was done is reported. Waits are not counted by the driver.
+        left = acted[shot["done"]:]
+        actions = actions[:next(i for i, a in enumerate(actions) if a is acted[shot["done"] - 1]) + 1]
+        acted = acted[:shot["done"]]
+    last = acted[-1] if acted else None
+    if last:
+        gui.focused = last["do"] in ("click", "double_click", "type") or (
+            last["do"] == "key" and last["key"].split("+")[-1] not in ("Return", "Escape"))
     text = f"Did: {describe(actions)}."
-    if gui.same(base64.b64decode(shot["thumb"])) and any(a["do"] != "wait" for a in actions):
+    if shot["unseen"]:
+        text += (" The typed text changed nothing on the screen." + (f" Not done: {describe(left)}." if left else "")
+                 + " Look at the image: if the field does not hold the text, name the field in target of type.")
+        gui.focused = False
+    if gui.same(base64.b64decode(shot["thumb"])) and acted and not shot["unseen"]:
         text += (" The screen looks the same as before, so this probably missed or had no effect. Do not repeat it "
                  "unchanged. Describe the target more exactly, zoom in on it first, or try another way.")
     if zoom:
