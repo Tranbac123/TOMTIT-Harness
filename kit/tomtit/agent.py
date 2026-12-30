@@ -244,7 +244,7 @@ class TomtitAgent(BaseAgent):
         return "tomtit"
 
     def version(self) -> str:
-        return "0.5.3"
+        return "0.6.0"
 
     async def setup(self, environment: BaseEnvironment) -> None:
         self.logs_dir.mkdir(parents=True, exist_ok=True)
