@@ -12,6 +12,7 @@ from pathlib import Path, PurePosixPath
 from types import SimpleNamespace
 from urllib.parse import parse_qsl, unquote, urlsplit
 
+from .browser import SITE_PAGE, actions_of, browse
 from .constraints import absent, violations
 from .gui import FINISH, SCREEN, Gui, gui_scope
 
@@ -85,6 +86,10 @@ class Web:
     questioned: set = field(default_factory=set)  # submissions refused once for the model to confirm
     files: dict = field(default_factory=dict)
     pending: int = 0  # form that still has to confirm the last submission
+    shells: set = field(default_factory=set)  # pages that are empty without JavaScript
+    browser: bool = False  # a page was seen that needs the browser, or has controls outside its POST forms
+    shown: str = ""  # page whose numbered controls the model saw last
+    changed: int = 0  # requests of the last browser step that the site accepted
 
     def __post_init__(self):
         self.links.add(self.start)
@@ -153,6 +158,8 @@ class Contract:
             tools.append(WEB_READ)
             if self.web.writable:
                 tools.append(WEB_SUBMIT)
+            if self.web.browser:
+                tools.append(SITE_PAGE)
         tools.extend(TOOLS)
         if self.web or any(p.lower().endswith(TEXTS) for p in self.inputs):
             tools.append(READ_PDF)
@@ -539,6 +546,9 @@ def describe(address, page, posted=''):
         return {'url':address, 'links':[], 'forms':[], 'tables':[], **page}
     tables = [[[' '.join(cell.stripped_strings) for cell in row.find_all(['th', 'td'])]
                for row in table.find_all('tr')] for table in page.find_all('table')]
+    scripts = bool(page.select('script'))
+    loose = any(not (form := e.find_parent('form')) or form.get('method','').lower() != 'post'
+                for e in page.select('button,select,textarea,input:not([type=hidden])'))
     for tag in page.select('script,style,template,[hidden],input[type=hidden]'):
         if tag.name != 'input':
             tag.decompose()
@@ -568,7 +578,8 @@ def describe(address, page, posted=''):
     for tag in page.select('tr,li,p,br,h1,h2,h3,div'):
         tag.append('\\n')
     text = '\\n'.join(' '.join(row.split()) for row in page.get_text(' ').splitlines() if row.strip())
-    return {'url':address, 'links':list(dict.fromkeys(links)), 'forms':forms, 'text':text, 'tables':tables}
+    return {'url':address, 'links':list(dict.fromkeys(links)), 'forms':forms, 'text':text, 'tables':tables,
+            'shell': scripts and not links and not forms and len(text) < 300, 'loose': loose}
 def submit():
     address, idx, action, controls, posted = request['form']
     if posted:  # a page that only exists as the answer to a submission, such as a confirmation
@@ -755,6 +766,8 @@ async def web_action(call, environment, web, deadline, required=()):
             raise ValueError(f"{len(unseen)} of {len(urls)} URLs did not appear as a link on any page read so far: "
                              + " ".join(u[:200] for u in unseen[:3]) + ". Read the page that links to them first.")
         request = {"urls": urls}
+        if any(rendered(web, u) for u in urls):
+            return await read_rendered(args, environment, web, urls, left, deadline)
         if "follow" in args:
             prefix = args["follow"]
             if isinstance(prefix, str) and len(prefix) >= 2 and prefix[0] == prefix[-1] and prefix[0] in "\"'":
@@ -795,6 +808,13 @@ async def web_action(call, environment, web, deadline, required=()):
     rest = pages.pop() if "url" not in pages[-1] else {}
     if not posting and left:
         rest["listed"] = left
+    if shells := [p["url"] for p in pages if p.get("shell")]:
+        web.shells.update(shells)
+        web.visited.update(shells)
+        web.browser = True
+        return await read_rendered({}, environment, web, shells, left, deadline)
+    if any(p.get("loose") for p in pages):
+        web.browser = True
     summary = []
     web.pending = 0
     for page in pages:
@@ -816,8 +836,10 @@ async def web_action(call, environment, web, deadline, required=()):
                 if form not in web.forms:
                     web.forms.append(form)
                 summary.append(f"POST form {web.forms.index(form)+1} {form[2]} {form[3]}")
-                if page.get("confirm") == form[1]:
+                if page.get("confirm") == form[1] and posting:
                     web.pending = web.forms.index(form) + 1
+        if page.get("loose") and len(pages) == 1:
+            summary.append("[This page has controls outside a POST form, such as a search field. web_page can use them.]")
     text = "\n".join(summary)
     chunk = text[offset:offset+8000]
     if len(text) > offset+8000:
@@ -834,6 +856,117 @@ async def web_action(call, environment, web, deadline, required=()):
         chunk += (f"\n[The site shows form {web.pending} to confirm this submission, so it is probably not saved yet. Compare the "
                   f"values above with the task. If they are right, submit form {web.pending} once, then read the record again.]")
     return f"Cached {len(web.visited)} pages in web_pages.\n" + chunk, True
+
+
+def rendered(web, address):
+    """Whether this page only exists with JavaScript."""
+    return address.split("#")[0] in web.shells
+
+
+def shorten(page):
+    """The page for the model. The full text is in web_pages, and controls in the part left out are still listed."""
+    text = page["text"]
+    if len(text) <= 6500:
+        return text
+    head, tail = text[:4500], text[-800:]
+    left = [c for c in page["controls"] if c not in head and c not in tail]
+    return (head + "\n[Part left out. The full text and tables are in web_pages.]\n" + tail
+            + ("\nControls in the part left out: " + " ".join(left[:30])[:1500] if left else ""))
+
+
+def register(web, answer):
+    for page in answer["pages"]:
+        web.visited.add(page["url"])
+        web.links.update(page["links"])
+    web.links.update(answer["extra"])
+
+
+async def read_rendered(args, environment, web, urls, left, deadline):
+    """web_read for pages that need JavaScript. Same rules: only links that were seen, nothing is changed."""
+    prefix, note = args.get("follow"), ""
+    if prefix is not None and (not isinstance(prefix, str) or len(prefix.strip("\"' ")) < 2):
+        raise ValueError("follow must be the start of the links to read, as shown on the page.")
+    plain = [u for u in urls if not rendered(web, u)]
+    urls = [u for u in urls if rendered(web, u)]
+    try:
+        answer = await browse(environment, execute, web, urls, [], deadline)
+        register(web, answer)
+        if prefix:
+            prefix = prefix.strip("\"' ")
+            start = prefix if "://" in prefix else web.start.split("#")[0].rstrip("/") + "/" + prefix.lstrip("/")
+            starts = (start, web.start.split("#")[0].rstrip("/") + "/#/" + prefix.lstrip("/#"))
+            links = [u for p in answer["pages"] for u in p["links"]]
+            links = [u for u in dict.fromkeys(links) if u.startswith(starts) and u not in web.visited and rendered(web, u)]
+            if links:
+                more = await browse(environment, execute, web, links[:MAX_PAGES], [], deadline)
+                register(web, more)
+                answer = {**more, "pages": answer["pages"] + more["pages"], "failed": answer["failed"] + more["failed"]}
+                left += len(links[MAX_PAGES:])
+            else:
+                note = "\nNo unread links match follow."
+    except TimeoutError:
+        web.shown = ""
+        return "Web read timed out. Request fewer pages.", False
+    pages = answer["pages"]
+    web.shown = pages[0]["url"] if len(pages) == 1 else ""
+    if not pages:
+        return "Could not be read: " + " ".join(answer["failed"]), False
+    text = "\n".join(p["url"] + "\n" + (shorten(p) if len(pages) == 1 else p["text"][:max(150, min(550, 7000 // len(pages)))])
+                     for p in pages) + note
+    if len(pages) == 1 and any(c for c in pages[0]["controls"]):
+        text += "\n[Numbered controls can be used with web_page.]"
+    for name, urls in (("Request these again", answer["unread"] + plain), ("Could not be read", answer["failed"])):
+        if urls:
+            text += f"\n[{name}: " + " ".join(urls) + "]"
+    if left:
+        text += f"\n[{left} more unread pages. Repeat the call.]"
+    return f"Cached {len(web.visited)} pages in web_pages.\n" + text, True
+
+
+async def page_action(call, environment, web, deadline, required=()):
+    """One browser step of the model: open a page, or use controls of the page it saw last."""
+    args = json.loads(call.function.arguments)
+    if not web or not web.browser or not isinstance(args, dict) or set(args) - {"url", "actions"}:
+        raise ValueError("web_page takes only url and actions, and only on sites that need a browser.")
+    web.changed, actions, address = 0, actions_of(args.get("actions") or []), args.get("url")
+    if address is not None and address not in web.links:
+        raise ValueError("This address did not appear as a link on any page read so far. Read the page that links to it first.")
+    if actions and address in (web.shown, None) and web.shown:
+        address = None
+    elif actions:
+        raise ValueError("Open the page first without actions. Then use the control numbers it shows.")
+    elif address is None and not web.shown:
+        raise ValueError("Give the url of the page to open.")
+    texts = {str(a["control"]): a["text"] for a in actions if a["do"] in ("fill", "select")}
+    if texts:
+        errors, questions = check_payload(texts, None, required)
+        if errors:
+            raise ValueError("Nothing was done. " + "; ".join(errors) + ".")
+        signature = json.dumps([web.shown, texts], sort_keys=True)
+        if questions and signature not in web.questioned:
+            web.questioned.add(signature)
+            raise ValueError("Nothing was done yet: " + "; ".join(questions) + ". Correct it. If it is right as it is, send "
+                             "the same call again.")
+    try:
+        answer = await browse(environment, execute, web, [address] if address else [], actions, deadline)
+    except TimeoutError:
+        web.shown = ""
+        return ("Timed out. The outcome is unknown. Open the page again and check it before any further action." if actions
+                else "The page did not load in time."), False
+    register(web, answer)
+    web.changed = len(answer["changes"])
+    if not answer["pages"]:
+        return "The page could not be opened.", False
+    page = answer["pages"][-1]
+    web.shown = page["url"]
+    lines = [f"{answer['did']} of {len(actions)} actions done."] if actions else []
+    lines += [answer["problem"]] if answer["problem"] else []
+    lines += ["Sent: " + "; ".join(answer["changes"]) + "."] if answer["changes"] else []
+    lines += ["Note: " + "; ".join(answer["notes"]) + "."] if answer["notes"] else []
+    if answer["uncertain"]:
+        lines.append("Open the record again before any further action. Do not repeat the save.")
+    text = "\n".join([*lines, page["url"], shorten(page)])
+    return text, not answer["problem"] and not answer["uncertain"]
 
 
 async def recover(environment, web, urls, deadline):

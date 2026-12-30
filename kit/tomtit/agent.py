@@ -12,12 +12,14 @@ from harbor.environments.base import BaseEnvironment
 from harbor.models.agent.context import AgentContext
 from harbor.models.trajectories.trajectory import Trajectory
 
+from .browser import HINT
 from .constraints import date_notes, requirements
 from .gui import CHECK, GUIDE, screen_action
 from .model import MODEL, REASONING, TEMPERATURE, Model, size
 from .progress import RECOVERIES, REVIEW, REVIEW_PROMPT, REVIEWS, SCREEN_STEPS, Progress, open_items
 from .tools import (
-    MODULES, Contract, dispatch, execute, json_outputs, output_state, prepare, read_pdf, view_image, web_action,
+    MODULES, Contract, dispatch, execute, json_outputs, output_state, page_action, prepare, read_pdf, view_image,
+    web_action,
 )
 
 BUDGET = 565  # seconds. The runner stops the agent at 600.
@@ -349,7 +351,7 @@ class TomtitAgent(BaseAgent):
             state.compact()
             tools = state.contract.tools()
             if state.phase() == "finalize":
-                tools = [t for t in tools if t["function"]["name"] in ("run_shell", "web_submit", "screen", "finish")
+                tools = [t for t in tools if t["function"]["name"] in ("run_shell", "web_submit", "web_page", "screen", "finish")
                          or state.unconfirmed and t["function"]["name"] == "web_read"]
             tools = [t for t in tools if t["function"]["name"] != avoid] or tools
             avoid = ""
@@ -453,6 +455,15 @@ class TomtitAgent(BaseAgent):
                             if ok and call.function.name == "web_submit":
                                 state.changes += not state.contract.web.pending
                                 progress.changed()
+                        elif call.function.name == "web_page":
+                            text, ok = await page_action(call, environment, state.contract.web, state.deadline,
+                                                         state.requirements)
+                            state.changes += state.contract.web.changed
+                            if state.contract.web.changed or "outcome is unknown" in text:
+                                state.unconfirmed = True
+                                progress.changed()
+                            elif ok:
+                                state.unconfirmed = False
                         else:
                             text, ok = await dispatch(call, environment, state.contract, state.deadline, state.blocks)
                         if call.function.name == "run_shell":
@@ -463,6 +474,9 @@ class TomtitAgent(BaseAgent):
                             # An empty folder can be the right answer, so it only shows in the status line.
                             state.verified = not any(v and v != "empty folder" for v in state.outputs.values())
                         full = text
+                        if (web := state.contract.web) and web.browser and HINT not in state.messages[0]["content"]:
+                            state.messages[0]["content"] += HINT
+                            state.steps[0]["message"] = state.messages[0]["content"]
                         if ok and call.function.name in ("read_pdf", "web_read") and state.has_seen(text):
                             # Reread of an unchanged source that is still in context.
                             text, ok = "Unchanged. The full text is above. Continue with the next step.", False
