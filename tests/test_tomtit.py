@@ -367,7 +367,7 @@ def test_audit_runs_once_and_gui_leaves_trajectory(tmp_path, monkeypatch):
     code = "open('/app/output/b.txt','w').write(open('/app/files/a.txt').read())"
     replies, seen = [code, None, "print(open('/app/output/b.txt').read())", None], []
     async def complete(self, messages, tools, required, deadline):
-        seen.append((required, messages[-1]["content"] == AUDIT))
+        seen.append((required, str(messages[-1]["content"]).startswith(AUDIT)))
         command = replies[len(seen) - 1]
         message = {"role": "assistant", "content": None if command else "done"}
         if command:

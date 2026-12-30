@@ -47,3 +47,26 @@ def test_little_time_is_not_spent_on_more_checks():
     state.audited = True
     state.ask_check()
     assert not state.open_check() and state.done == "completed_unchecked"
+
+
+def test_short_documents_stand_in_the_first_message(tmp_path, monkeypatch):
+    """The rules are there from the start, stay there, and the final check goes back to them."""
+    long = [shell(f"print('{c}' * 7000)") for c in "abc"]
+    plan = [("read_pdf", {"path": "/app/files/a.txt"}), WRITE, *long, None, READ, None]
+    script, trace = play(tmp_path, monkeypatch, TASK, plan)
+    first = script.seen[0][1][0]["content"]
+    assert "=== /app/files/a.txt ===\n5" in first and first in script.seen[-1][1][0]["content"]
+    assert "stands in full in the first message" in script.seen[1][1][-1]["content"]
+    audit = next(m[-1]["content"] for _, m in script.seen if "audit once" in str(m[-1]["content"]))
+    assert "clause by clause: /app/files/a.txt" in audit and trace["steps"][0]["message"] == first
+
+
+def test_many_or_long_documents_are_left_to_the_model(tmp_path, monkeypatch):
+    for name, count, text in (("many", 5, "5"), ("long", 1, "x" * 7000)):
+        root = tmp_path / name
+        (root / "files").mkdir(parents=True)
+        for i in range(count):
+            (root / "files" / f"f{i}.txt").write_text(text)
+        script, _ = play(root, monkeypatch, TASK, [WRITE, None, READ, None])
+        given = [f for f in ("a.txt", *(f"f{i}.txt" for i in range(count))) if f"=== /app/files/{f} ===" in script.seen[0][1][0]["content"]]
+        assert given == ([] if name == "many" else ["a.txt"])
