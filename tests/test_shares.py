@@ -91,9 +91,10 @@ def test_checks_prefer_a_model_that_reasons(setup):
     assert [name for _, name, _ in sent] == ["v-pro", "v-swift"]
 
 
-def test_only_screen_tasks_stay_with_the_first_choice(setup):
-    for screen, expected in ((True, {"v-swift"}), (False, {"v-swift", "v-pro", "v-flash"})):
-        client, clock, sent = setup(THREE)
+def test_only_screen_positions_stay_with_one_model(setup):
+    other = "v-pro:49000:medium,v-swift:61000:off,v-flash:74000:off"
+    for shares, screen, expected in ((THREE, True, {"v-swift"}), (other, True, {"v-swift"}), (other, False, {"v-swift", "v-pro", "v-flash"})):
+        client, clock, sent = setup(shares)
         client.screen = screen
         ask(client, clock, 25, content=[{"type": "text", "text": "x" * 40000}])
         assert {name for _, name, _ in sent} == expected
