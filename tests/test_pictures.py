@@ -49,7 +49,7 @@ def test_notes_replace_a_picture_and_are_served_again(tmp_path, monkeypatch):
 def test_two_pictures_need_no_notes(tmp_path, monkeypatch):
     pictures(tmp_path, 2)
     plan = [("view_image", {"path": "/app/files/p1.png"}), ("view_image", {"path": "/app/files/p2.png"}),
-            shell("open('/app/output/b.txt','w').write('1 2')"), None, shell("print(1)"), None]
+            shell("open('/app/output/b.txt','w').write('1 2')"), None, shell("print(open('/app/output/b.txt').read())"), None]
     def replies(n, messages, tools):
         assert tools is not None
         return plan.pop(0)
@@ -60,7 +60,7 @@ def test_two_pictures_need_no_notes(tmp_path, monkeypatch):
 def test_a_failed_note_leaves_the_picture_available(tmp_path, monkeypatch):
     pictures(tmp_path, 3)
     plan = [("view_image", {"path": f"/app/files/p{i}.png"}) for i in (1, 2, 3, 1)]
-    plan += [shell("open('/app/output/b.txt','w').write('1')"), None, shell("print(1)"), None]
+    plan += [shell("open('/app/output/b.txt','w').write('1')"), None, shell("print(open('/app/output/b.txt').read())"), None]
     def replies(n, messages, tools):
         if tools is None:
             raise TimeoutError

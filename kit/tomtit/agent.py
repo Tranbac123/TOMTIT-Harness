@@ -4,6 +4,7 @@ import asyncio
 import json
 import re
 import time
+from collections import Counter
 from dataclasses import dataclass, field
 
 from openai import APIError
@@ -24,6 +25,7 @@ from .tools import (
 )
 
 BUDGET = 565  # seconds. The runner stops the agent at 600.
+CHECKS = 2  # times a missing or outdated final check is asked for again
 COMPACT_ABOVE, COMPACT_TO = 48000, 32000  # characters of history
 
 
@@ -55,6 +57,9 @@ cannot read for certain. Do not solve the task and do not add anything that is n
 
 The task:
 """
+CHECK_AGAIN = """The outputs changed after your check, so what is saved now was not checked. Print the saved content once more with
+a tool and compare the corrected values with the sources and the task. Change it only if a value is wrong."""
+UNCHECKED = "Nothing was checked: that answer used no tool. Call a tool now that reads the saved outputs or the affected pages."
 RECHECK = """The site was changed after your last reading of it. Read the affected pages once more and confirm that
 each change took effect exactly once and nothing else changed. Do not repeat a change that took effect."""
 
@@ -74,6 +79,9 @@ class AgentState:
     calls: dict = field(default_factory=dict)  # tool and arguments -> last result
     changes: int = 0  # accepted form submissions
     audited: bool = False
+    proven: bool = True  # a tool step succeeded since the last check was asked for
+    checked: str = ""  # digest of the outputs when that check was asked for
+    asked: int = 0  # times a check was asked for again
     instruction: str = ""
     requirements: list = field(default_factory=list)  # stated forms of labelled text, each with its source
     unconfirmed: bool = False  # the site was changed and not read again since
@@ -144,6 +152,40 @@ class AgentState:
         self.status = "completed_with_unresolved" if args["unresolved"] else "completed"
         return "Finished.", True
 
+    def ask_check(self):
+        self.proven, self.checked = False, self.progress.digest
+
+    def open_check(self):
+        """What the last check still lacks, or an empty text. Decided from the state, not from what the model says."""
+        if not self.audited and not self.reminded or self.asked >= CHECKS or self.deadline - time.monotonic() < 60:
+            return ""
+        if not self.proven:
+            text = UNCHECKED
+        elif self.checked != self.progress.digest:
+            text = CHECK_AGAIN
+        else:
+            return ""
+        self.asked += 1
+        self.ask_check()
+        return text
+
+    @property
+    def done(self):
+        """Status of a run that ends now. A check that never took place is not hidden."""
+        if self.unconfirmed:
+            return "completed_unconfirmed_change"
+        due = self.contract and (self.contract.inputs or self.contract.web)
+        fresh = not self.checked or self.checked == self.progress.digest
+        return "completed" if self.proven and fresh and (self.audited or not due) else "completed_unchecked"
+
+    def shows_result(self, name, arguments):
+        """Whether a successful step looked at what the task is judged by: a saved output or the site."""
+        if name != "run_shell":
+            return name in ("web_read", "web_page") or name in ("read_pdf", "view_image") and not self.outputs
+        args = json.loads(arguments)
+        code = "\n".join([args.get("command", ""), *(self.blocks.get(b, "") for b in args.get("use") or [])])
+        return not self.outputs or any(p in code or p.rstrip("/").rsplit("/", 1)[-1] in code for p in ("/app/output", *self.outputs))
+
     def review(self, arguments):
         """End the task when every requirement is shown to be met. Otherwise name what is left to do."""
         left = open_items(arguments)
@@ -153,9 +195,12 @@ class AgentState:
             return "Still open: " + "; ".join(left) + ".\nDo only this now. What is already confirmed needs no further check.", True
         if not self.audited and self.deadline - time.monotonic() > 90:
             self.audited = True
+            self.ask_check()
             return "One independent check is left. " + AUDIT, True
+        if text := self.open_check():
+            return text, True
         self.report = {"requirements": json.loads(arguments)["requirements"]}
-        self.status = "completed"
+        self.status = self.done
         return "Every requirement is confirmed. Finished.", True
 
     def forget(self, ids):
@@ -257,6 +302,8 @@ class TomtitAgent(BaseAgent):
             steps=state.steps,
             extra={"configuration": {"model": MODEL, "reasoning": REASONING, "temperature": TEMPERATURE or "default"},
                    "status": state.status, "outputs_readable": bool(state.outputs) and state.verified,
+                   **({"submissions": dict(Counter(web.outcomes))} if state.contract and (web := state.contract.web)
+                      and web.outcomes else {}),
                    **({"completion": state.report} if state.report else {})},
         )
         tmp = self.logs_dir / "trajectory.json.tmp"
@@ -440,15 +487,21 @@ class TomtitAgent(BaseAgent):
                     evidence = state.contract.inputs or state.contract.web
                     if evidence and not state.audited and state.deadline - time.monotonic() > 90:
                         state.audited = auditing = True
+                        state.ask_check()
                         state.messages += [{"role": "assistant", "content": content or "Done."},
                                            {"role": "user", "content": AUDIT + await self._notes(state, environment)}]
                         continue
                     if state.unconfirmed and not state.reminded and state.deadline - time.monotonic() > 60:
                         state.reminded = auditing = True
+                        state.ask_check()
                         state.messages += [{"role": "assistant", "content": content or "Done."},
                                            {"role": "user", "content": RECHECK}]
                         continue
-                    state.status = "completed_unconfirmed_change" if state.unconfirmed else "completed"
+                    if text := state.open_check():
+                        auditing = True
+                        state.messages += [{"role": "assistant", "content": content or "Done."}, {"role": "user", "content": text}]
+                        continue
+                    state.status = state.done
                     return
                 state.messages.append({"role": "user", "content": "Use the tool to create and verify the output."})
                 known = progress.record("No tool call", False)
@@ -478,17 +531,17 @@ class TomtitAgent(BaseAgent):
                                                               state.requirements, ask)
                             ok = image is not None
                         elif name == "review" and reviewing:
-                            audited = state.audited
                             text, ok = state.review(call.function.arguments)
-                            auditing = state.audited and not audited
+                            auditing = not state.proven  # the next step has to be a tool
                         elif call.function.name == "finish" and gui:
                             text, ok = state.finish(call.function.arguments)
                         elif call.function.name in ("web_read", "web_submit"):
                             text, ok = await web_action(call, environment, state.contract.web, state.deadline,
                                                         state.requirements)
-                            if call.function.name == "web_submit":
-                                state.unconfirmed = True  # also when the outcome is unknown
-                            elif ok:
+                            sent = state.contract.web.outcomes[-1:] if call.function.name == "web_submit" else []
+                            if sent and sent[0] in ("accepted", "unknown"):
+                                state.unconfirmed = True
+                            elif ok and not sent:
                                 state.unconfirmed = False
                             if ok and call.function.name == "web_submit":
                                 state.changes += not state.contract.web.pending
@@ -512,6 +565,8 @@ class TomtitAgent(BaseAgent):
                             # An empty folder can be the right answer, so it only shows in the status line.
                             state.verified = not any(v and v != "empty folder" for v in state.outputs.values())
                         full = text
+                        if ok and not state.proven and state.shows_result(name, call.function.arguments):
+                            state.proven = True  # also when the result is the same as before
                         if (web := state.contract.web) and web.browser and HINT not in state.messages[0]["content"]:
                             state.messages[0]["content"] += HINT
                             state.steps[0]["message"] = state.messages[0]["content"]

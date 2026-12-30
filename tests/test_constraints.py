@@ -141,5 +141,5 @@ def test_unconfirmed_change_is_reread_before_finishing(tmp_path, monkeypatch):
     prompts, status = run("checked", [read, send, write, None, write, None, read, None])
     assert "a.json: ngay is '31/01/2027'" in prompts[4]  # advice in the audit
     assert prompts[6] == RECHECK and status == "completed"
-    prompts, status = run("unchecked", [read, send, write, None, None, None])
+    prompts, status = run("unchecked", [read, send, write] + [None] * 5)  # text only, so it is asked twice more
     assert prompts[5] == RECHECK and status == "completed_unconfirmed_change"
