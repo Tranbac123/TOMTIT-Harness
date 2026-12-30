@@ -896,7 +896,16 @@ finally:
 """
 
 _CHECK = """
-import json, csv, os, sys
+import csv, hashlib, json, os, sys, zipfile
+def digest(path):
+    # The content only: saving a workbook again changes its time stamps.
+    if path.endswith('/'):
+        return [[f, digest(os.path.join(d, f))] for d, _, files in sorted(os.walk(path)) for f in sorted(files)]
+    if path.endswith('.xlsx') and zipfile.is_zipfile(path):
+        with zipfile.ZipFile(path) as z:
+            return [[i.filename, i.CRC] for i in z.infolist() if not i.filename.startswith('docProps/')]
+    with open(path, 'rb') as f:
+        return hashlib.sha256(f.read()).hexdigest()
 def check(path):
     if path.endswith('/'):
         if os.path.islink(path.rstrip('/')) or not os.path.isdir(path):
@@ -926,7 +935,13 @@ for path in sys.argv[1:]:
         report[path] = check(path)
     except Exception:
         report[path] = 'unreadable'
-print(json.dumps(report))
+state = []
+for path in sys.argv[1:]:
+    try:
+        state.append([path, digest(path)])
+    except (OSError, ValueError, zipfile.BadZipFile):
+        state.append([path, None])
+print(json.dumps([report, hashlib.sha256(json.dumps(state).encode()).hexdigest()]))
 """
 
 
@@ -988,12 +1003,16 @@ async def dispatch(call, environment, contract, deadline, blocks=None):
     return f"exit={result.return_code}\n{output}", result.return_code == 0
 
 
-async def inspect_outputs(environment, contract, deadline):
-    """Problem per required output. An empty string means present and readable."""
+async def output_state(environment, contract, deadline):
+    """Problem per required output, empty when present and readable, and a digest of their content."""
     result = await execute(environment, _CHECK, contract.outputs, deadline)
     if result.return_code:
-        return dict.fromkeys(contract.outputs, "unknown")
-    return json.loads(result.stdout)
+        return dict.fromkeys(contract.outputs, "unknown"), ""
+    return tuple(json.loads(result.stdout))
+
+
+async def inspect_outputs(environment, contract, deadline):
+    return (await output_state(environment, contract, deadline))[0]
 
 
 async def json_outputs(environment, contract, deadline):

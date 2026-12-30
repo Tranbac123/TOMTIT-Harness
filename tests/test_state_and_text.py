@@ -216,7 +216,7 @@ def test_failed_reads_are_never_called_unchanged(tmp_path, monkeypatch):
     monkeypatch.setattr(Model, "complete", complete)
     asyncio.run(agent.run("Read /app/files/bad.pdf. Write /app/output/a.json", Fixture(tmp_path), AgentContext()))
     trace = (tmp_path / "trajectory.json").read_text()
-    assert "Unchanged" not in trace and trace.count("PDF is damaged") == 6 and "no_progress" in trace
+    assert "Unchanged" not in trace and trace.count("PDF is damaged") == 9 and "no_progress" in trace
 
 
 def test_pages_can_be_read_from_a_kept_list(tmp_path):
