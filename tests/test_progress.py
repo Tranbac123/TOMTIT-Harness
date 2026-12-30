@@ -18,16 +18,16 @@ class Script:
 
     async def __call__(self, model, messages, tools, required, deadline):
         from openai.types.chat import ChatCompletion
-        self.seen.append(([t["function"]["name"] for t in tools], json.loads(json.dumps(messages))))
+        self.seen.append(([t["function"]["name"] for t in tools or []], json.loads(json.dumps(messages))))
         n = len(self.seen)
         reply = self.replies(n, messages, tools) if callable(self.replies) else self.replies[n - 1]
-        message = {"role": "assistant", "content": None if reply else "done"}
-        if reply:
+        message = {"role": "assistant", "content": reply if isinstance(reply, str) else None if reply else "done"}
+        if reply and not isinstance(reply, str):
             message["tool_calls"] = [{"id": f"c{n}", "type": "function", "function": {
                 "name": reply[0], "arguments": json.dumps(reply[1])}}]
         return ChatCompletion.model_validate(dict(
             id=f"r{n}", model="m", object="chat.completion", created=1,
-            choices=[dict(index=0, finish_reason="tool_calls" if reply else "stop", message=message)]))
+            choices=[dict(index=0, finish_reason="tool_calls" if message.get("tool_calls") else "stop", message=message)]))
 
 
 def play(tmp_path, monkeypatch, instruction, replies, env=None):

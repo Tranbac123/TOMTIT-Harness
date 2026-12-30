@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import re
 import time
 from dataclasses import dataclass, field
 
@@ -47,6 +48,13 @@ totals. Recompute calculated values from the sources with independent code and p
 values. For changes made on the site, reread the affected pages. Correct anything wrong. Do not repeat a
 change that already took effect."""
 
+NOTES = """Write down what this picture shows, for someone who cannot see it and has to do the task below. Copy all text
+that is readable, line by line, with numbers, codes and dates exactly as written. Keep table rows together. Describe stamps,
+signatures, handwriting, corrections, crossed out text and marked boxes, and what they refer to. Write [?] after anything you
+cannot read for certain. Do not solve the task and do not add anything that is not in the picture.
+
+The task:
+"""
 RECHECK = """The site was changed after your last reading of it. Read the affected pages once more and confirm that
 each change took effect exactly once and nothing else changed. Do not repeat a change that took effect."""
 
@@ -74,6 +82,7 @@ class AgentState:
     started: float = field(default_factory=time.monotonic)
     pace: list = field(default_factory=list)  # seconds taken by recent steps, waiting included
     progress: Progress = field(default_factory=Progress)
+    notes: dict = field(default_factory=dict)  # "path page n" -> what the picture shows
     final: bool = False  # only writing the outputs is left, whatever the clock says
 
     @property
@@ -167,11 +176,22 @@ class AgentState:
             ways = ["another control, menu or search field on the screen", "scrolling or paging to the part not seen yet"]
         return "; ".join(ways)
 
+    def old_images(self):
+        return [m for m in self.messages if isinstance(m.get("content"), list)][:-2]
+
+    @staticmethod
+    def picture(text):
+        """Source of a picture that view_image showed, or an empty text for a screenshot."""
+        found = re.match(r"Image (.+ page \d+)(?:\n|$)", text)
+        return found[1] if found else ""
+
     def compact(self):
         """Shrink old evidence in stages. Instructions and recent exchanges stay complete."""
-        images = [m for m in self.messages if isinstance(m.get("content"), list)]
-        for m in images[:-2]:
-            m["content"] = m["content"][0]["text"] + "\n[Image no longer shown. View it again if needed.]"
+        for m in self.old_images():
+            text = m["content"][0]["text"]
+            note = self.notes.get(self.picture(text))
+            m["content"] = text + (f"\n[Picture removed. Notes made from it:]\n{note}" if note else
+                                   "\n[Image no longer shown. View it again if needed.]")
         if size(self.messages) <= COMPACT_ABOVE:
             return
         names = {c["id"]: c["function"]["name"] for m in self.messages for c in m.get("tool_calls") or []}
@@ -325,6 +345,21 @@ class TomtitAgent(BaseAgent):
         notes = [n for path, value in data.items() for n in date_notes(state.instruction, path, value)]
         return "\nCheck these values: " + "; ".join(notes) if notes else ""
 
+    async def _note_pictures(self, state, ask):
+        """Have the content of a picture written down before it leaves the history."""
+        for m in state.old_images():
+            source = state.picture(m["content"][0]["text"])
+            if not source or source in state.notes or state.deadline - time.monotonic() < 60:
+                continue
+            try:
+                response = await ask([{"role": "user", "content": [{"type": "text", "text": NOTES + state.messages[1]["content"][:4000]},
+                                                                   m["content"][1]]}], None, "notes of " + source)
+            except (APIError, TimeoutError):
+                continue  # the picture can be viewed again
+            text = (response.choices[0].message.content or "").strip() if response.choices else ""
+            if text:
+                state.notes[source] = text[:6000]
+
     async def _loop(self, state, model, environment, context, key):
         auditing = reviewing = False
         avoid = ""  # tool of a loop just broken off, not offered for one step
@@ -333,15 +368,16 @@ class TomtitAgent(BaseAgent):
             progress.limit = SCREEN_STEPS
 
         async def ask(messages, tools, target):
-            """A side question about the last image. It is counted and recorded with the current step."""
-            response = await model.complete(messages, tools, True, state.deadline)
+            """A side question about one image. It is counted and recorded with the current step."""
+            response = await model.complete(messages, tools, bool(tools), state.deadline)
             usage, calls = response.usage, response.choices[0].message.tool_calls if response.choices else None
             if usage:
                 context.n_input_tokens = (context.n_input_tokens or 0) + usage.prompt_tokens
                 context.n_output_tokens = (context.n_output_tokens or 0) + usage.completion_tokens
             state.steps[-1]["extra"].setdefault("located", []).append({
                 "target": target.replace(key, "[redacted]"), "response_id": response.id,
-                "answer": (calls[0].function.arguments if calls else "").replace(key, "[redacted]")[:200],
+                "answer": ((calls[0].function.arguments if calls else response.choices[0].message.content if response.choices
+                            else "") or "").replace(key, "[redacted]")[:6000],
                 "prompt_tokens": usage.prompt_tokens if usage else None,
                 "completion_tokens": usage.completion_tokens if usage else None})
             return response
@@ -352,6 +388,7 @@ class TomtitAgent(BaseAgent):
                 return
             progress.taken += 1
             began = time.monotonic()
+            await self._note_pictures(state, ask)
             state.compact()
             tools = state.contract.tools()
             if state.phase() == "finalize":
@@ -428,7 +465,7 @@ class TomtitAgent(BaseAgent):
                             raise ValueError("Send exactly one new tool call per step.")
                         state.seen.add(call.id)
                         if call.function.name == "view_image":
-                            text, image = await view_image(call, environment, state.contract, state.deadline)
+                            text, image = await view_image(call, environment, state.contract, state.deadline, state.notes)
                             ok = True
                         elif call.function.name == "read_pdf":
                             text, ok = await read_pdf(call, environment, state.contract, state.deadline)
