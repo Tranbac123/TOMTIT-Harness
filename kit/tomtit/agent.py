@@ -17,7 +17,7 @@ from harbor.models.trajectories.trajectory import Trajectory
 from .browser import HINT
 from .constraints import date_notes, requirements
 from .gui import CHECK, GUIDE, screen_action
-from .model import MODEL, REASONING, TEMPERATURE, Model, size
+from .model import TEMPERATURE, Model, configuration, size
 from .progress import RECOVERIES, REVIEW, REVIEW_PROMPT, REVIEWS, SCREEN_STEPS, Progress, open_items
 from .tools import (
     MODULES, Contract, dispatch, execute, json_outputs, output_state, page_action, prepare, read_pdf, view_image,
@@ -300,7 +300,7 @@ class TomtitAgent(BaseAgent):
             agent={"name": self.name(), "version": self.version(), "model_name": model,
                    "tool_definitions": state.contract.tools() + [REVIEW] if state.contract else []},
             steps=state.steps,
-            extra={"configuration": {"model": MODEL, "reasoning": REASONING, "temperature": TEMPERATURE or "default"},
+            extra={"configuration": {"models": configuration(), "temperature": TEMPERATURE or "default"},
                    "status": state.status, "outputs_readable": bool(state.outputs) and state.verified,
                    **({"submissions": dict(Counter(web.outcomes))} if state.contract and (web := state.contract.web)
                       and web.outcomes else {}),
@@ -422,7 +422,7 @@ class TomtitAgent(BaseAgent):
                 context.n_input_tokens = (context.n_input_tokens or 0) + usage.prompt_tokens
                 context.n_output_tokens = (context.n_output_tokens or 0) + usage.completion_tokens
             state.steps[-1]["extra"].setdefault("located", []).append({
-                "target": target.replace(key, "[redacted]"), "response_id": response.id,
+                "target": target.replace(key, "[redacted]"), "response_id": response.id, "model_name": getattr(model, "used", model.name),
                 "answer": ((calls[0].function.arguments if calls else response.choices[0].message.content if response.choices
                             else "") or "").replace(key, "[redacted]")[:6000],
                 "prompt_tokens": usage.prompt_tokens if usage else None,
@@ -460,7 +460,7 @@ class TomtitAgent(BaseAgent):
                 raise ValueError("Invalid response metadata")
             content = (message.content or "").replace(key, "[redacted]")
             step = {"step_id": len(state.steps) + 1, "source": "agent",
-                    "message": content, "model_name": model.name,
+                    "message": content, "model_name": getattr(model, "used", model.name),
                     "extra": {"response_id": response.id, "finish_reason": choice.finish_reason,
                               "returned_model": getattr(response, "model", None),
                               **({"retries": model.retries} if getattr(model, "retries", None) else {})}}
