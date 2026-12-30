@@ -82,10 +82,21 @@ def test_every_model_gets_its_own_options(setup):
     assert {name for _, name, _ in sent} == {"v-swift", "v-pro", "v-flash"} and client.used.startswith("x/")
 
 
-def test_pictures_stay_with_the_first_choice(setup):
+def test_checks_prefer_a_model_that_reasons(setup):
     client, clock, sent = setup(THREE)
-    ask(client, clock, 25, content=[{"type": "text", "text": "x" * 20000}])
-    assert {name for _, name, _ in sent} == {"v-swift"}
+    client.careful = True
+    ask(client, clock, 1)
+    client.careful = False
+    ask(client, clock, 1)
+    assert [name for _, name, _ in sent] == ["v-pro", "v-swift"]
+
+
+def test_only_screen_tasks_stay_with_the_first_choice(setup):
+    for screen, expected in ((True, {"v-swift"}), (False, {"v-swift", "v-pro", "v-flash"})):
+        client, clock, sent = setup(THREE)
+        client.screen = screen
+        ask(client, clock, 25, content=[{"type": "text", "text": "x" * 40000}])
+        assert {name for _, name, _ in sent} == expected
 
 
 def test_a_refusal_for_quota_moves_the_step_on(setup):

@@ -85,8 +85,10 @@ class Model:
         self.shares = {full.get(name): share for name, share in shares(configuration()).items()}
         if None in self.shares or not (connection.resolved_base_url and connection.api_key):
             raise ValueError("Missing or invalid Track 2 model connection")
-        self.name = next(iter(self.shares))  # the first choice, and the only one for pictures
+        self.name = next(iter(self.shares))  # the first choice
         self.used = self.name  # the model of the last answer
+        self.screen = False  # only the first choice: positions on a screen were not checked with the others
+        self.careful = False  # prefer a model that reasons, for checks
         self.retries = []  # error classes of the current call that were followed by another attempt
         self.client = AsyncOpenAI(
             api_key=connection.api_key, base_url=connection.resolved_base_url,
@@ -123,7 +125,9 @@ class Model:
         chars = size(messages) + len(str(tools or ""))
         images = 3200 * sum(isinstance(m.get("content"), list) for m in messages)
         self.retries = []
-        names = [self.name] if images else list(self.shares)  # coordinates were only checked with the first choice
+        names = [self.name] if self.screen else list(self.shares)
+        if self.careful:
+            names.sort(key=lambda n: self.shares[n][1].keys() <= {"temperature"})
         for attempt in range(len(WAITS) + 1):
             slot = await self._reserve(lambda n: int(chars * self.ratio[n]) + images + self.reply[n], deadline, names)
             name = slot[2]

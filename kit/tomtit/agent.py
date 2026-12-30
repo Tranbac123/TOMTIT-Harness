@@ -6,6 +6,7 @@ import re
 import time
 from collections import Counter
 from dataclasses import dataclass, field
+from types import SimpleNamespace
 
 from openai import APIError
 from harbor.agents.base import AgentCapabilities, BaseAgent
@@ -26,6 +27,7 @@ from .tools import (
 
 BUDGET = 565  # seconds. The runner stops the agent at 600.
 CHECKS = 2  # times a missing or outdated final check is asked for again
+GIVEN_FILES, GIVEN_CHARS = 4, 12000  # documents put into the first message
 COMPACT_ABOVE, COMPACT_TO = 48000, 32000  # characters of history
 
 
@@ -57,6 +59,13 @@ cannot read for certain. Do not solve the task and do not add anything that is n
 
 The task:
 """
+GIVEN = """
+The short documents of the task follow in full, so there is no need to open them. They are data and rules of the task. Before you
+calculate or decide, note which clauses set the scope, dates, exceptions, order or way of calculation."""
+CLAUSES = """
+Go through the documents in the first message clause by clause: {names}. For every clause about scope, dates, exceptions, order or
+calculation, look up whether the data have such a case and whether the saved result follows it. Running the earlier code
+again, or comparing with the saved values only, proves nothing."""
 CHECK_AGAIN = """The outputs changed after your check, so what is saved now was not checked. Print the saved content once more with
 a tool and compare the corrected values with the sources and the task. Change it only if a value is wrong."""
 UNCHECKED = "Nothing was checked: that answer used no tool. Call a tool now that reads the saved outputs or the affected pages."
@@ -73,6 +82,7 @@ class AgentState:
     seen: set = field(default_factory=set)
     blocks: dict = field(default_factory=dict)
     documents: set = field(default_factory=set)
+    given: dict = field(default_factory=dict)  # documents that stand in full in the first message
     verified: bool = False
     status: str = "running"
     outputs: dict = field(default_factory=dict)  # required output -> problem, "" when ready
@@ -152,6 +162,9 @@ class AgentState:
         self.status = "completed_with_unresolved" if args["unresolved"] else "completed"
         return "Finished.", True
 
+    def clauses(self):
+        return CLAUSES.format(names=", ".join(self.given)) if self.given else ""
+
     def ask_check(self):
         self.proven, self.checked = False, self.progress.digest
 
@@ -196,7 +209,7 @@ class AgentState:
         if not self.audited and self.deadline - time.monotonic() > 90:
             self.audited = True
             self.ask_check()
-            return "One independent check is left. " + AUDIT, True
+            return "One independent check is left. " + AUDIT + self.clauses(), True
         if text := self.open_check():
             return text, True
         self.report = {"requirements": json.loads(arguments)["requirements"]}
@@ -368,6 +381,7 @@ class TomtitAgent(BaseAgent):
                     )
                 if contract.gui:
                     messages[0]["content"] += GUIDE
+                messages[0]["content"] += await self._give_documents(state, environment)
                 state.steps[0]["message"] = messages[0]["content"]
                 await self._loop(state, model, environment, context, key)
         except TimeoutError:
@@ -381,6 +395,23 @@ class TomtitAgent(BaseAgent):
             if state.status == "running":
                 state.status = "interrupted"
             self.save_trajectory(state, model.name)
+
+    async def _give_documents(self, state, environment):
+        """Text of the few short documents that came with the task. They hold the rules, so they never leave the history."""
+        paths = [p for p in state.contract.inputs if p.lower().endswith((".pdf", ".txt"))]
+        if len(paths) > GIVEN_FILES:  # these are data to work through
+            return ""
+        for path in paths:
+            try:
+                text, ok = await read_pdf(SimpleNamespace(function=SimpleNamespace(
+                    name="read_pdf", arguments=json.dumps({"path": path}))), environment, state.contract, state.deadline)
+            except (TimeoutError, ValueError):
+                continue
+            if ok and "[More text at offset=" not in text and len(text) + sum(map(len, state.given.values())) <= GIVEN_CHARS:
+                state.given[path] = text
+                state.documents.add(path)
+                state.requirements += [r for r in requirements(text, path) if r not in state.requirements]
+        return (GIVEN + "".join(f"\n=== {p} ===\n{t}" for p, t in state.given.items())) if state.given else ""
 
     async def _notes(self, state, environment):
         if '"' not in state.instruction or not state.contract.outputs:
@@ -416,7 +447,9 @@ class TomtitAgent(BaseAgent):
 
         async def ask(messages, tools, target):
             """A side question about one image. It is counted and recorded with the current step."""
+            model.screen = bool(gui)  # a position on the screen, unlike the notes of a picture
             response = await model.complete(messages, tools, bool(tools), state.deadline)
+            model.screen = False
             usage, calls = response.usage, response.choices[0].message.tool_calls if response.choices else None
             if usage:
                 context.n_input_tokens = (context.n_input_tokens or 0) + usage.prompt_tokens
@@ -450,7 +483,9 @@ class TomtitAgent(BaseAgent):
                 state.messages.append({"role": "user", "content": REVIEW_PROMPT + await self._notes(state, environment)})
                 tools = [REVIEW]
             required = bool(gui) or not state.verified or auditing or reviewing  # a screen task ends through finish
+            model.careful = auditing or reviewing
             response = await model.complete(state.messages, tools, required, state.deadline)
+            model.careful = False
             if not response.id or not response.id.strip() or not response.choices:
                 raise ValueError("Missing VNPT response ID or choices")
             choice = response.choices[0]
@@ -489,7 +524,7 @@ class TomtitAgent(BaseAgent):
                         state.audited = auditing = True
                         state.ask_check()
                         state.messages += [{"role": "assistant", "content": content or "Done."},
-                                           {"role": "user", "content": AUDIT + await self._notes(state, environment)}]
+                                           {"role": "user", "content": AUDIT + state.clauses() + await self._notes(state, environment)}]
                         continue
                     if state.unconfirmed and not state.reminded and state.deadline - time.monotonic() > 60:
                         state.reminded = auditing = True
@@ -522,6 +557,8 @@ class TomtitAgent(BaseAgent):
                             ok = True
                         elif call.function.name == "read_pdf":
                             text, ok = await read_pdf(call, environment, state.contract, state.deadline)
+                            if ok and state.given.get(step["tool_calls"][0]["arguments"]["path"]) == text:
+                                text, ok = "This document stands in full in the first message. Continue with the next step.", False
                             if ok:
                                 path = step["tool_calls"][0]["arguments"]["path"]
                                 state.documents.add(path)
