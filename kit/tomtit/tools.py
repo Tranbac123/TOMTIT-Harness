@@ -74,6 +74,8 @@ WEB_READ = {"type": "function", "function": {
         "urls": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": MAX_PAGES,
                  "description": f"Up to {MAX_PAGES} full URLs seen on earlier pages. Pick the ones the task needs."},
         "offset": {"type": "integer", "minimum": 0},
+        "all_pages": {"type": "boolean", "description": "With the one url of a list that is split into numbered pages: read all its "
+                                                        "pages into web_pages in one step. Then filter them with run_shell."},
         "follow": {"type": "string", "description": f"Additionally read up to {MAX_PAGES} unread links from these pages whose path starts with this prefix, "
                                   "in page order. To read chosen links only, list them in urls."}},
         "additionalProperties": False},
@@ -689,7 +691,7 @@ def send(address, action, data, keys):
             confirm = idx
             break
     return {**describe(actual, page, posted), 'confirm': confirm}
-pages, unread, failed = [], [], []
+pages, unread, failed, known = [], [], [], []
 def keep(page):
     line = json.dumps(page, ensure_ascii=False)
     if cookie in line or cookie.partition('=')[2] in line:
@@ -698,7 +700,9 @@ def keep(page):
                       | {'forms': [{'action': f[2], 'fields': f[3]} for f in page['forms']]}, ensure_ascii=False)
     with open('/tmp/tomtit-pages.json', 'a', encoding='utf-8') as cache:
         cache.write('\\n' + line + '\\n')
-    page.pop('tables')
+    tables = page.pop('tables')
+    if request.get('all_pages'):
+        page['rows'], page['head'] = sum(len(t) for t in tables), max(tables, key=len)[0] if any(tables) else []
     pages.append(page)
 def read(addresses):
     for address in addresses:
@@ -709,13 +713,41 @@ def read(addresses):
             page = describe(*fetch(address))
         except Exception:
             failed.append(address)
-        else:
-            keep(page)
+            continue
+        if request.get('all_pages'):
+            # The first page often has a second address. Its rows must not count twice.
+            if page['tables'] and page['tables'] in known:
+                continue
+            known.append(page['tables'])
+        keep(page)
 try:
     prefix = request.get('follow')
     remaining = 0
     if 'form' in request:
         keep(submit())
+    elif request.get('all_pages'):
+        # Page by page along the links that the pages read so far show.
+        base = request['urls'][0]
+        def parts(link):
+            found = url.urlsplit(link)
+            return found[:3], dict(url.parse_qsl(found.query, keep_blank_values=True))
+        def same_list(link):
+            (place, query), (other, new) = parts(base), parts(link)
+            changed = [k for k in query.keys() | new.keys() if query.get(k) != new.get(k)]
+            return (place == other and len(changed) == 1 and new.get(changed[0], '').isdigit()
+                    and query.get(changed[0], '1').isdigit())
+        done, waiting = set(), [base]
+        while waiting and len(done) < 150:
+            address = waiting.pop(0)
+            done.add(address)
+            count = len(pages)
+            read([address])
+            if len(pages) > count:
+                page = pages[-1]
+                waiting += [link for link in page['links'] if same_list(link) and link not in done and link not in waiting]
+                if count:
+                    page.update(text=page['text'][:200], forms=[])
+        remaining = len(waiting)
     elif prefix:
         # Slow list pages are not parsed again to find their links.
         cached = load_pages() if request['reuse'] else {}
@@ -739,6 +771,21 @@ try:
 except Exception:
     sys.exit('Web request failed')
 """
+
+
+def list_pages(address, links):
+    """Links to other pages of the same list: the same address, but one number in the query differs."""
+    def parts(link):
+        found = urlsplit(link)
+        return found[:3], dict(parse_qsl(found.query, keep_blank_values=True))
+    base, query = parts(address)
+    found = {}
+    for link in links:
+        place, other = parts(link)
+        changed = [k for k in query.keys() | other.keys() if query.get(k) != other.get(k)]
+        if place == base and len(changed) == 1 and other.get(changed[0], "").isdigit() and query.get(changed[0], "1").isdigit():
+            found[link] = int(other[changed[0]])
+    return found
 
 
 # One kept variable as JSON, if it is a list of strings.
@@ -828,7 +875,7 @@ async def web_action(call, environment, web, deadline, required=()):
             unread = await kept_urls(args.pop("urls_from"), environment, web, deadline)
             args["urls"], left = unread[:MAX_PAGES], len(unread[MAX_PAGES:])
         urls = args.get("urls")
-        if (set(args) - {"urls", "offset", "follow"} or not isinstance(urls, list)
+        if (set(args) - {"urls", "offset", "follow", "all_pages"} or type(args.get("all_pages", False)) is not bool or not isinstance(urls, list)
                 or not all(isinstance(u, str) for u in urls)):
             raise ValueError('urls must be a JSON array of strings, and follow and offset are separate arguments, '
                              f'such as {{"urls": ["{web.start}"], "follow": "/path/"}}.')
@@ -838,6 +885,11 @@ async def web_action(call, environment, web, deadline, required=()):
             raise ValueError(f"{len(unseen)} of {len(urls)} URLs did not appear as a link on any page read so far: "
                              + " ".join(u[:200] for u in unseen[:3]) + ". Read the page that links to them first.")
         request = {"urls": urls}
+        if args.get("all_pages"):
+            if len(urls) != 1 or "follow" in args or rendered(web, urls[0]):
+                raise ValueError("all_pages needs exactly one url of a list with numbered pages, and no follow. Lists that need a "
+                                 "browser are loaded with web_page.")
+            request["all_pages"] = True
         if any(rendered(web, u) for u in urls):
             return await read_rendered(args, environment, web, urls, left, deadline)
         if "follow" in args:
@@ -906,6 +958,18 @@ async def web_action(call, environment, web, deadline, required=()):
         web.browser = True
     summary = []
     web.pending = 0
+    if request.get("all_pages"):
+        for page in pages:
+            web.visited.add(page["url"])
+            web.links.update(page["links"])
+        rows = sum(p.get("rows", 0) for p in pages)
+        missing = rest.get("unread", []) + rest.get("failed", [])
+        return (f"Read {len(pages)} pages of this list into web_pages, {rows} table rows in all, header rows included. "
+                f"Columns: {pages[0].get('head')}. First page: {pages[0]['url']}, last page: {pages[-1]['url']}.\n"
+                + pages[0]["text"][:1500]
+                + (f"\n[Not read: {' '.join(missing[:20])}]" if missing else "")
+                + (f"\n[{rest['remaining']} known pages of the list are still unread.]" if rest.get("remaining") else "")
+                + "\n[Filter the rows of all pages with run_shell. Links to details can be read with web_read.]"), True
     for page in pages:
         web.visited.add(page["url"])
         web.links.update(page["links"])
@@ -927,6 +991,9 @@ async def web_action(call, environment, web, deadline, required=()):
                 summary.append(f"POST form {web.forms.index(form)+1} {form[2]} {form[3]}")
                 if page.get("confirm") == form[1] and posting:
                     web.pending = web.forms.index(form) + 1
+        if len(pages) == 1 and not posting and (more := list_pages(page["url"], page["links"])):
+            summary.append(f"[This list has more pages, up to number {max(more.values())}. To search or count in it, call web_read "
+                           "with this url and all_pages true: one step reads all of them into web_pages.]")
         if page.get("loose") and len(pages) == 1:
             summary.append("[This page has controls outside a POST form, such as a search field. web_page can use them.]")
     text = "\n".join(summary)
