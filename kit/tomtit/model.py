@@ -85,9 +85,9 @@ class Model:
         self.shares = {full.get(name): share for name, share in shares(configuration()).items()}
         if None in self.shares or not (connection.resolved_base_url and connection.api_key):
             raise ValueError("Missing or invalid Track 2 model connection")
-        self.name = next(iter(self.shares))  # the first choice
+        self.name = full.get(MODEL) if full.get(MODEL) in self.shares else next(iter(self.shares))  # also reads screens
         self.used = self.name  # the model of the last answer
-        self.screen = False  # only the first choice: positions on a screen were not checked with the others
+        self.screen = False  # only this model: positions on a screen were not checked with the others
         self.careful = False  # prefer a model that reasons, for checks
         self.retries = []  # error classes of the current call that were followed by another attempt
         self.client = AsyncOpenAI(
