@@ -103,7 +103,7 @@ def test_web_scope_and_submissions():
     instruction = f"Use {url} with /app/.session and write /app/output/report.json"
     readonly = Contract.parse(instruction)
     # Attachments of a site can be documents or images.
-    assert {t["function"]["name"] for t in readonly.tools()} == {"run_shell", "web_read", "read_pdf", "view_image"}
+    assert {t["function"]["name"] for t in readonly.tools()} == {"run_shell", "web_read", "read_pdf", "view_image", "read_images"}
     with pytest.raises(ValueError):
         Contract.parse(instruction + " via Chromium")
     web = Contract.parse("Hãy xử lý " + instruction).web

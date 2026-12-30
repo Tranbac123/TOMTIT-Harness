@@ -194,7 +194,7 @@ class AgentState:
     def shows_result(self, name, arguments):
         """Whether a successful step looked at what the task is judged by: a saved output or the site."""
         if name != "run_shell":
-            return name in ("web_read", "web_page") or name in ("read_pdf", "view_image") and not self.outputs
+            return name in ("web_read", "web_page") or name in ("read_pdf", "view_image", "read_images") and not self.outputs
         args = json.loads(arguments)
         code = "\n".join([args.get("command", ""), *(self.blocks.get(b, "") for b in args.get("use") or [])])
         return not self.outputs or any(p in code or p.rstrip("/").rsplit("/", 1)[-1] in code for p in ("/app/output", *self.outputs))
@@ -346,7 +346,8 @@ class TomtitAgent(BaseAgent):
                         "for extracting PDF text. Example Python command body: "
                         "for path in input_files:\n    if path.endswith('.pdf'): print(pdf_text(path))\n"
                         "These are built-ins. Never import pdf_text, pdfminer, os, glob or PDF libraries. "
-                        "Use view_image on images or scanned PDF pages. For complex tasks, "
+                        "Use read_images to read several pictures or scanned PDF pages in one step, and view_image to look at one "
+                        "yourself. For complex tasks, "
                         "split the work into short Python blocks. Aim for under 1500 tokens per call. "
                         "Read rules with pdf_text(path) directly. Use save_as to store a block "
                         "of functions or data, then use an ordered list of names in use to "
@@ -423,6 +424,47 @@ class TomtitAgent(BaseAgent):
         notes = [n for path, value in data.items() for n in date_notes(state.instruction, path, value)]
         return "\nCheck these values: " + "; ".join(notes) if notes else ""
 
+    async def _read_images(self, call, state, environment, ask, model):
+        """Transcribe several pictures side by side. Each call sees one picture and not the history, so it costs little."""
+        args = json.loads(call.function.arguments)
+        paths, look_for = (args.get("paths"), args.get("look_for") or "") if isinstance(args, dict) else (None, "")
+        if (not isinstance(paths, list) or not 1 <= len(paths) <= 8 or not all(isinstance(p, str) for p in paths)
+                or not isinstance(look_for, str) or set(args) - {"paths", "look_for"}):
+            raise ValueError("read_images takes paths, a JSON array of 1 to 8 strings, and look_for, a text.")
+        slots = asyncio.Semaphore(3)
+
+        async def read(entry):
+            path, _, page = entry.partition("#")
+            if page and not page.isdigit():
+                return entry, None, "the page after # must be a number"
+            view = SimpleNamespace(function=SimpleNamespace(name="view_image", arguments=json.dumps(
+                {"path": path, **({"page": int(page)} if page else {}), "original": bool(look_for)})))
+            async with slots:
+                try:
+                    text, image = await view_image(view, environment, state.contract, state.deadline, state.notes)
+                    if not image:
+                        return entry, text.split("\n", 1)[1], ""
+                    focus = f"\n\nPay special attention to: {look_for[:500]}" if look_for else ""
+                    response = await ask([{"role": "user", "content": [
+                        {"type": "text", "text": NOTES + state.instruction[:4000] + focus},
+                        {"type": "image_url", "image_url": {"url": image}}]}], None, f"notes of {state.picture(text)}")
+                except ValueError as error:
+                    return entry, None, str(error)
+                except (APIError, TimeoutError):
+                    return entry, None, "no answer in time, try it again or use view_image"
+            note = (response.choices[0].message.content or "").strip() if response.choices else ""
+            if note:
+                state.notes[state.picture(text)] = note[:6000]
+            return entry, note[:3500] or None, "" if note else "no text came back, use view_image"
+
+        model.careful = True
+        try:
+            found = await asyncio.gather(*(read(p) for p in dict.fromkeys(paths)))
+        finally:
+            model.careful = False
+        text = "\n\n".join(f"=== {entry} ===\n{note or 'Not read: ' + problem}" for entry, note, problem in found)
+        return text, any(note for _, note, _ in found)
+
     async def _note_pictures(self, state, ask):
         """Have the content of a picture written down before it leaves the history."""
         for m in state.old_images():
@@ -447,7 +489,8 @@ class TomtitAgent(BaseAgent):
 
         async def ask(messages, tools, target):
             """A side question about one image. It is counted and recorded with the current step."""
-            model.screen = bool(gui)  # a position on the screen, unlike the notes of a picture
+            place = tools is not None  # a position on the screen, unlike the notes of a picture
+            model.screen = place
             response = await model.complete(messages, tools, bool(tools), state.deadline)
             model.screen = False
             usage, calls = response.usage, response.choices[0].message.tool_calls if response.choices else None
@@ -555,6 +598,8 @@ class TomtitAgent(BaseAgent):
                         if call.function.name == "view_image":
                             text, image = await view_image(call, environment, state.contract, state.deadline, state.notes)
                             ok = True
+                        elif name == "read_images":
+                            text, ok = await self._read_images(call, state, environment, ask, model)
                         elif call.function.name == "read_pdf":
                             text, ok = await read_pdf(call, environment, state.contract, state.deadline)
                             if ok and state.given.get(step["tool_calls"][0]["arguments"]["path"]) == text:

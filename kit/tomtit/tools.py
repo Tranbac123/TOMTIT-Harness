@@ -39,6 +39,16 @@ VIEW = {"type": "function", "function": {
         "original": {"type": "boolean", "description": "Show the picture again although its notes exist, to check a detail."}},
         "required": ["path"], "additionalProperties": False},
 }}
+READ_IMAGES = {"type": "function", "function": {
+    "name": "read_images",
+    "description": "Read up to 8 pictures or scanned PDF pages in one step. Each is transcribed on its own and the text of all is "
+                   "returned. Use this first when several pictures matter, and view_image only to check a detail yourself.",
+    "parameters": {"type": "object", "properties": {
+        "paths": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 8,
+                  "description": "Absolute paths. For a page of a PDF add # and its number, such as /app/files/scan.pdf#2."},
+        "look_for": {"type": "string", "description": "What to pay attention to, such as handwritten corrections or totals."}},
+        "required": ["paths"], "additionalProperties": False},
+}}
 MAX_PAGES = 40  # pages read by one web_read call
 FILES = "/tmp/tomtit-files/"  # attachments downloaded from the task site
 WHEELS = Path(__file__).parent / "wheels"
@@ -172,7 +182,7 @@ class Contract:
         if self.web or any(p.lower().endswith(TEXTS) for p in self.inputs):
             tools.append(READ_PDF)
         if self.web or any(p.lower().endswith(IMAGES + (".pdf",)) for p in self.inputs):
-            tools.append(VIEW)
+            tools += [VIEW, READ_IMAGES]
         return tools
 
 
