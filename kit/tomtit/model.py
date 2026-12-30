@@ -21,6 +21,7 @@ MODEL = os.environ.get("TOMTIT_MODEL", "v-swift")
 REASONING = os.environ.get("TOMTIT_REASONING", "off")  # off, on (Flash, Swift), low, medium or xhigh (Pro)
 TEMPERATURE = os.environ.get("TOMTIT_TEMPERATURE", "")  # empty: the service default
 WAITS = (2, 10, 20)
+QUOTA_WAITS = (20, 40, 61)  # after a refusal for quota, if the gateway does not say how long
 
 
 def settings(model, reasoning, temperature=""):
@@ -33,6 +34,14 @@ def settings(model, reasoning, temperature=""):
     if model in ("v-flash", "v-swift") and reasoning == "on":
         return {**options, "extra_body": {"chat_template_kwargs": {"enable_thinking": True}}}
     raise ValueError(f"{model} has no reasoning setting {reasoning!r}")
+
+
+def quota_wait(exc, attempt):
+    """Seconds until the next attempt: what the gateway asks for, or a growing part of the one minute window."""
+    try:
+        return min(61, max(1, float(exc.response.headers["retry-after"]) + 1))
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return QUOTA_WAITS[attempt]
 
 
 def size(messages):
@@ -118,7 +127,7 @@ class Model:
                                              RateLimitError, TimeoutError))
                 if not transient or attempt == len(WAITS):
                     raise exc from None
-                wait = 61 if isinstance(exc, RateLimitError) else WAITS[attempt]
+                wait = quota_wait(exc, attempt) if isinstance(exc, RateLimitError) else WAITS[attempt]
                 if time.monotonic() + wait >= deadline:
                     raise exc from None
                 self.retries.append(type(exc).__name__)
