@@ -124,6 +124,10 @@ def number(text, words):
     return int(found[0])
 
 
+def names(contract):
+    return [t["function"]["name"] for t in contract.tools()]
+
+
 async def main():
     server = ThreadingHTTPServer(("127.0.0.1", 8080), Shop)
     threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -151,9 +155,9 @@ async def main():
 
     # Read only: the page is shown, and nothing can be changed.
     contract, web, act = await start("Chỉ đọc")
-    assert "web_page" not in str(contract.tools())
+    assert "web_page" not in names(contract)
     text, ok = await act("web_read", urls=[SITE + "/"])
-    assert ok and "web_page" in str(contract.tools()) and "Showing 25 of 60" in text and SITE + "/#/items/I-003" in text, text
+    assert ok and "web_page" in names(contract) and "Showing 25 of 60" in text and SITE + "/#/items/I-003" in text, text
     assert "SECRET" not in text and "ICON" not in text and "other.local" not in text.replace("Out [http://other.local/x]", ""), text
     assert not any("other.local" in link for link in web.links)
     text, _ = await act("web_page", url=SITE + "/#/grid")
@@ -240,7 +244,7 @@ async def main():
     assert Shop.hosts == {"shop.local:8080"} and not any("ping" in p for _, p, _ in Shop.writes), (Shop.hosts, Shop.writes)
     assert "synthetic-value" not in Path("/tmp/tomtit-pages.json").read_text()
     screen = Contract.parse("Dùng màn hình DISPLAY=:1 với xdotool, trình duyệt đang mở")
-    assert screen.web is None and "web_page" not in str(screen.tools())
+    assert screen.web is None and "web_page" not in names(screen)
     print("OK")
 
 
