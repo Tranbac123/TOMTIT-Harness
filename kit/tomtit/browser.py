@@ -8,6 +8,8 @@ checked before it is sent, sent once, and reported.
 import json
 import time
 
+from .ledger import LEDGER
+
 ACTIONS = 8
 SITE_PAGE = {"type": "function", "function": {
     "name": "web_page",
@@ -24,7 +26,9 @@ SITE_PAGE = {"type": "function", "function": {
             "times": {"type": "integer", "description": "click only: repeat while the control is there, for \"load more\"."},
             "confirm": {"type": "boolean", "description": "Accept a question the site asks in a dialog box after this "
                                                           "action. Without it the question is declined and reported."}},
-            "required": ["do", "control"]}}},
+            "required": ["do", "control"]}},
+        "repeat": {"type": "string", "description": "Only if the task asks for the very same change several times: the exact "
+                                                    "words of the task that say so."}},
         "additionalProperties": False},
 }}
 HINT = """
@@ -111,9 +115,8 @@ _SHOW = """() => {
 }"""
 
 # Lives in the task container until the task ends. Commands come from the harness through a socket.
-_SERVER = """
-import hashlib, json, os, re, socket, sys, time, urllib.parse as url
-from pathlib import Path
+_SERVER = LEDGER + """
+import socket, sys
 from playwright.sync_api import sync_playwright, Error
 SHOW = sys.argv[1]
 base = Path('/tmp/tomtit-browser')
@@ -123,7 +126,7 @@ class Refused(Exception):
     pass
 class Site:
     def __init__(self, play, origin):
-        self.origin, self.writable, self.sent, self.notes, self.changes = origin, False, {}, [], []
+        self.origin, self.writable, self.outcomes, self.notes, self.changes, self.repeat = origin, False, [], [], [], 0
         self.waiting, self.agree, self.extra, self.uncertain, self.active = set(), False, [], False, False
         self.context = play.chromium.launch().new_context(accept_downloads=True, viewport={'width': 1400, 'height': 1000})
         self.context.set_default_timeout(4000)
@@ -145,18 +148,26 @@ class Site:
             return route.abort()
         if request.method not in ('GET', 'HEAD', 'OPTIONS'):
             name = request.method + ' ' + url.urlsplit(request.url).path
-            key = hashlib.sha256((request.method + request.url + '\\0').encode() + (request.post_data_buffer or b'')).hexdigest()
+            key = self.key(request)
             if not self.writable:
                 self.notes.append(name + ' was blocked: this task does not allow changes on the site')
                 return route.abort()
             if not self.active:
                 self.notes.append(name + ' was blocked: it did not come from an action of this step')
                 return route.abort()
-            if self.sent.get(key):
-                self.notes.append(name + ' was blocked: exactly this was already sent and ' + self.sent[key])
-                return route.abort()
-            self.sent[key] = 'its outcome is unknown'
+            before, target = earlier([key]), request.method + ' ' + url.urldefrag(request.url)[0]
+            if before:
+                # Setting a value again is right after another value was set in between. Anything else needs the task to ask.
+                other = request.method in ('PUT', 'PATCH') and any(e.get('target') == target and e.get('outcome') == 'accepted'
+                    and e.get('at', 0) > before.get('at', 0) for k, e in sent().items() if k != key)
+                if not other and not (before['outcome'] == 'accepted' and before.get('times', 1) < self.repeat):
+                    self.notes.append(name + ' was blocked: the same was already sent with ' + before.get('tool', 'a tool') + ' and '
+                        + ('accepted' if before['outcome'] == 'accepted' else 'its outcome is unknown'))
+                    return route.abort()
+            book([key], outcome='unknown', tool='web_page', target=target, at=time.time())
         route.continue_()
+    def key(self, request):
+        return identity(request.method, request.url, pairs_of(request.headers.get('content-type', ''), request.post_data_buffer))
     def done(self, request):
         self.waiting.discard(request)
         if request.method in ('GET', 'HEAD', 'OPTIONS'):
@@ -164,18 +175,23 @@ class Site:
         response = request.response()
         status = response.status if response else 0
         name = request.method + ' ' + url.urlsplit(request.url).path
-        key = hashlib.sha256((request.method + request.url + '\\0').encode() + (request.post_data_buffer or b'')).hexdigest()
+        key = self.key(request)
         if 200 <= status < 400:
-            self.sent[key] = 'accepted'
+            book([key], outcome='accepted')
+            self.outcomes.append('accepted')
             self.changes.append(name + ' accepted (' + str(status) + ')')
         else:
-            if 400 <= status < 500:
-                self.sent[key] = ''  # refused by the site, so it may be corrected or tried again
-            self.notes.append(name + ' refused by the site (' + str(status) + ')')
+            refused = 400 <= status < 500 and status != 408  # it may be corrected or tried again
+            if refused:
+                book([key], outcome='refused')
+            self.uncertain = self.uncertain or not refused
+            self.outcomes.append('refused' if refused else 'unknown')
+            self.notes.append(name + (' refused by the site (' if refused else ' failed, its outcome is unknown (') + str(status) + ')')
     def failed(self, request):
         self.waiting.discard(request)
         if request.method not in ('GET', 'HEAD', 'OPTIONS') and not any('was blocked' in n for n in self.notes):
             self.uncertain = True
+            self.outcomes.append('unknown')
             self.notes.append(request.method + ' ' + url.urlsplit(request.url).path + ' failed, its outcome is unknown')
     def popup(self, page):
         address = page.url
@@ -240,7 +256,11 @@ class Site:
             for _ in range(a.get('times', 1)):
                 handle.click()
                 self.settle()
-                if not handle.evaluate('e => e.isConnected && e.checkVisibility() && !e.disabled') or time.monotonic() > self.stop:
+                try:
+                    again = handle.evaluate('e => e.isConnected && e.checkVisibility() && !e.disabled')
+                except Error:  # the click opened another page, so it worked
+                    again = False
+                if not again or time.monotonic() > self.stop:
                     break
         elif do == 'fill':
             try:
@@ -273,6 +293,7 @@ class Site:
         self.settle()
     def run(self, command):
         self.writable, self.notes, self.changes, self.extra, self.uncertain = command['writable'], [], [], [], False
+        self.outcomes, self.repeat = [], command.get('repeat', 0)
         self.stop = time.monotonic() + command['budget']
         pages, unread, failed, problem, did = [], [], [], '', 0
         self.active = bool(command['actions'])
@@ -306,7 +327,7 @@ class Site:
             pages = [self.show()]
         self.active = False
         return {'pages': pages, 'unread': unread, 'failed': failed, 'problem': problem, 'did': did, 'notes': self.notes,
-                'changes': self.changes, 'extra': self.extra, 'uncertain': self.uncertain}
+                'changes': self.changes, 'extra': self.extra, 'uncertain': self.uncertain, 'outcomes': self.outcomes}
 server = socket.socket(socket.AF_UNIX)
 server.bind(str(base / 'socket'))
 os.chmod(base / 'socket', 0o600)
@@ -383,10 +404,11 @@ def actions_of(raw):
     return raw
 
 
-async def browse(environment, execute, web, urls, actions, deadline):
+async def browse(environment, execute, web, urls, actions, deadline, repeat=0):
     """Run one step in the browser. Returns its answer, or None if it did not come in time."""
     limit = min(60, deadline - time.monotonic())
-    command = {"origin": web.start, "writable": web.writable, "urls": urls, "actions": actions, "budget": max(5, limit - 25)}
+    command = {"origin": web.start, "writable": web.writable, "urls": urls, "actions": actions, "budget": max(5, limit - 25),
+               "repeat": repeat}
     result = await execute(environment, _CLIENT, [json.dumps(command), _SERVER, _SHOW], deadline, cap=60)
     if result.return_code:
         message = ((result.stdout or "") + (getattr(result, "stderr", None) or "")).strip().splitlines() or ["no message"]

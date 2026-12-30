@@ -71,7 +71,7 @@ class Local(Fixture):
         (root / ".session").write_text("session=synthetic-value")
 
     async def exec(self, command, cwd, timeout_sec):
-        for name in ("pages.json", "posted", "files"):
+        for name in ("pages.json", "posted", "files", "sent"):
             command = command.replace(f"/tmp/tomtit-{name}", str(self.root / f"tt-{name}"))
         result = await super().exec(command.replace("shop.local:8080", f"127.0.0.1:{self.port}"), cwd, timeout_sec)
         result.stdout = result.stdout.replace(f"127.0.0.1:{self.port}", "shop.local:8080").replace(

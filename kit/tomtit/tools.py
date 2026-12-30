@@ -15,6 +15,7 @@ from urllib.parse import parse_qsl, unquote, urlsplit
 from .browser import SITE_PAGE, actions_of, browse
 from .constraints import absent, violations
 from .gui import FINISH, SCREEN, Gui, gui_scope
+from .ledger import LEDGER, tidy, times_asked
 
 TOOLS = [{"type": "function", "function": {
     "name": "run_shell",
@@ -72,7 +73,9 @@ WEB_SUBMIT = {"type": "function", "function": {
     "description": "Submit one observed POST form once. Supply visible field names and string values. "
                    "The tool preserves hidden fields. Check the resulting page before proceeding.",
     "parameters": {"type": "object", "properties": {
-        "form": {"type": "integer"}, "fields": {"type": "object", "additionalProperties": {"type": "string"}}},
+        "form": {"type": "integer"}, "fields": {"type": "object", "additionalProperties": {"type": "string"}},
+        "repeat": {"type": "string", "description": "Only if the task asks for the very same submission several times: "
+                                                    "the exact words of the task that say so."}},
         "required": ["form", "fields"], "additionalProperties": False},
 }}
 
@@ -92,6 +95,9 @@ class Web:
     browser: bool = False  # a page was seen that needs the browser, or has controls outside its POST forms
     shown: str = ""  # page whose numbered controls the model saw last
     changed: int = 0  # requests of the last browser step that the site accepted
+    task: str = ""  # the instruction
+    unsure: set = field(default_factory=set)  # submissions with an unknown outcome, which may still be under way
+    outcomes: list = field(default_factory=list)  # accepted, refused, unsent or unknown, for every submission of both tools
 
     def __post_init__(self):
         self.links.add(self.start)
@@ -117,7 +123,7 @@ def web_scope(instruction):
     if re.search(r"không tạo, sửa|chỉ đọc|chỉ tra cứu|read.only|không (?:được )?(?:sửa|thay đổi) .*trên trang",
                  instruction, re.I):
         writable = False
-    return Web(start, writable)
+    return Web(start, writable, task=instruction)
 
 
 @dataclass(frozen=True)
@@ -471,8 +477,8 @@ print(json.dumps([{'url': u, 'links': p.get('links', []), 'file': p.get('file')}
 """
 
 # The session, hidden fields and response headers stay inside the task.
-_WEB = _PAGES + """
-import hashlib, json, re, sys, time, urllib.parse as url, urllib.request as http
+_WEB = _PAGES + LEDGER + """
+import sys, urllib.request as http
 start = time.monotonic()
 from bs4 import BeautifulSoup
 from pathlib import Path
@@ -585,7 +591,43 @@ def describe(address, page, posted=''):
     text = '\\n'.join(' '.join(row.split()) for row in page.get_text(' ').splitlines() if row.strip())
     return {'url':address, 'links':list(dict.fromkeys(links)), 'forms':forms, 'text':text, 'tables':tables,
             'shell': scripts and not links and not forms and len(text) < 300, 'loose': loose}
+def value_of(e):
+    if e.name == 'select':
+        options = e.select('option')
+        chosen = [o for o in options if o.has_attr('selected')] or options[:1]
+        return chosen[0].get('value', chosen[0].text) if chosen else ''
+    return e.text if e.name == 'textarea' else e.get('value', '')
+def as_browser(form, supplied):
+    # All fields a browser would send, so the same request is recognized whichever tool sends it.
+    pairs = []
+    for e in form.select('input[name],select[name],textarea[name]'):
+        kind = e.get('type','').lower()
+        if e['name'] in supplied or e.has_attr('disabled') or kind in ('submit','button','image','reset','file','password'):
+            continue
+        if kind not in ('radio','checkbox') or e.has_attr('checked'):
+            pairs.append((e['name'], value_of(e) or ('on' if kind == 'checkbox' else '')))
+    return pairs + list(supplied.items())
 def submit():
+    try:
+        address, action, data, keys, entry = prepare_form()
+    except Exception as error:  # nothing has left yet
+        sys.exit('UNSENT ' + type(error).__name__ + ': ' + str(error)[:200])
+    book(keys, outcome='unknown', **entry)
+    try:
+        return send(address, action, data, keys)
+    except http.HTTPError as error:
+        code, where = error.code, url.urldefrag(error.geturl() or '')[0]
+        if 400 <= code < 500 and code != 408 and where == url.urldefrag(action)[0]:
+            book(keys, outcome='refused')
+            text = ' '.join(BeautifulSoup(error.read(200000), 'html.parser').get_text(' ').split())
+            sys.exit('REFUSED ' + str(code) + ' ' + text[:300].replace(cookie, ''))
+        raise
+    except http.URLError as error:
+        if isinstance(error.reason, ConnectionRefusedError):
+            book(keys, outcome='unsent')
+            sys.exit('UNSENT the site did not answer')
+        raise
+def prepare_form():
     address, idx, action, controls, posted = request['form']
     if posted:  # a page that only exists as the answer to a submission, such as a confirmation
         actual, page = address, BeautifulSoup((POSTED / posted).read_bytes(), 'html.parser')
@@ -602,15 +644,28 @@ def submit():
     unseen = [c for c in request['codes'] if c.strip() not in known]
     if unseen:
         sys.exit('UNSEEN ' + ', '.join(unseen))
+    # The same request again is a mistake, unless the record was changed to something else in between or the task asks for it.
+    now = {e['name']: tidy(value_of(e)) for e in fields(form) if e['name'] in supplied}
+    keys = [request['signature'], identity('POST', action, as_browser(form, supplied))]
+    if before := earlier(keys):
+        changed = before.get('before') not in (None, now) and any(v and v != tidy(supplied[k]) for k, v in now.items())
+        if not changed and not (before['outcome'] == 'accepted' and before.get('times', 1) < request['repeat']):
+            sys.exit('DUPLICATE ' + before['outcome'] + ' ' + before.get('tool', ''))
+        store({k: e for k, e in sent().items() if not e.get('parent') or e['parent'] != before.get('answer')})
     data = [(e['name'],e.get('value','')) for e in form.select('input[type=hidden][name]')]
     data.extend(supplied.items())
+    return address, action, data, keys, {'tool': 'web_submit', 'before': now, 'parent': posted}
+def send(address, action, data, keys):
+    supplied = request['fields']
     actual, page = fetch(action, url.urlencode(data).encode())
+    book(keys, outcome='accepted')
     if isinstance(page, dict):
         return describe(actual, page)
     body = str(page).encode()
     name = hashlib.sha256(actual.encode() + body).hexdigest()
     POSTED.mkdir(mode=0o700, exist_ok=True)
     (POSTED / name).write_bytes(body)
+    book(keys, answer=name)
     posted = name if actual == action else ''
     # A confirmation carries the same submission on: only buttons are left, and it goes to the same address or
     # holds the values just sent.
@@ -723,7 +778,7 @@ async def web_action(call, environment, web, deadline, required=()):
         idx, fields = args.get("form"), args.get("fields")
         if not web.writable:
             raise ValueError("This task does not allow changes on the site.")
-        if set(args) != {"form", "fields"} or not isinstance(fields, dict):
+        if not {"form", "fields"} <= set(args) <= {"form", "fields", "repeat"} or not isinstance(fields, dict):
             raise ValueError('web_submit takes form (a number) and fields (an object), such as '
                              '{"form": 1, "fields": {"name": "value"}}.')
         if type(idx) is not int or not 1 <= idx <= len(web.forms):
@@ -737,9 +792,10 @@ async def web_action(call, environment, web, deadline, required=()):
             raise ValueError(f"Field values must be strings: {', '.join(wrong)}.")
         if len(json.dumps(fields)) > 8000:
             raise ValueError("The field values exceed 8000 characters.")
-        signature = json.dumps([form[:3], form[4:], fields], sort_keys=True)
-        if signature in web.submitted:
-            raise ValueError("This exact submission was already sent. Read the page again to see its effect.")
+        repeat = times_asked(args.get("repeat"), web.task)
+        signature = json.dumps([form[:3], form[4:], {k: tidy(v) for k, v in fields.items()}], sort_keys=True)
+        if signature in web.unsure:
+            raise ValueError(already_sent("unknown web_submit"))
         errors, questions = check_payload(fields, form, required)
         if errors:
             raise ValueError("Not sent. " + "; ".join(errors) + ".")
@@ -752,7 +808,8 @@ async def web_action(call, environment, web, deadline, required=()):
         # An e-mail address should come from the site or a document, not from memory. A code may follow from the
         # request, such as another size of a product, and the site checks it.
         codes = [] if confirmed else [v for v in fields.values() if re.fullmatch(r"[\w.+-]+@[\w-]+(\.[\w-]+)+", v.strip())]
-        request = {"urls": [form[0]], "form": form, "fields": fields, "codes": codes}
+        request = {"urls": [form[0]], "form": form, "fields": fields, "codes": codes, "signature": signature,
+                   "repeat": repeat}
     else:
         left = 0
         if "urls_from" in args:
@@ -806,6 +863,23 @@ async def web_action(call, environment, web, deadline, required=()):
         raise ValueError(f"Not sent yet: {message.split('UNSEEN ', 1)[1].strip()[:300]} is not on the pages read so "
                          "far. Check it for a typing error. If it comes from the task or a document, it is fine: send the "
                          "same call again.")
+    if posting and result and result.return_code:
+        for outcome in ("DUPLICATE ", "UNSENT ", "REFUSED "):
+            if outcome not in message:
+                continue
+            reason = message.split(outcome, 1)[1].strip()[:350]
+            if outcome == "DUPLICATE ":
+                raise ValueError(already_sent(reason))
+            web.submitted.discard(signature)
+            web.outcomes.append(outcome.strip().lower())
+            if outcome == "UNSENT ":
+                return f"Not sent: {reason}. Nothing changed on the site. Read the page with the form again.", False
+            return (f"The site refused this submission (HTTP {reason}). It was not saved. Correct the values, or read the "
+                    "page again."), False
+    if posting:
+        failed = result is None or bool(result.return_code)
+        web.outcomes.append("unknown" if failed else "accepted")
+        web.unsure.update([signature] * failed)
     if result is None or result.return_code:
         return ("POST outcome unknown. Re-read the page before any further action." if posting
                 else "Web read failed. Try a single observed page."), False
@@ -862,6 +936,14 @@ async def web_action(call, environment, web, deadline, required=()):
         chunk += (f"\n[The site shows form {web.pending} to confirm this submission, so it is probably not saved yet. Compare the "
                   f"values above with the task. If they are right, submit form {web.pending} once, then read the record again.]")
     return f"Cached {len(web.visited)} pages in web_pages.\n" + chunk, True
+
+
+def already_sent(reason):
+    """Refusal of a submission that is in the log. The reason is its outcome and the tool that sent it."""
+    outcome, _, tool = reason.partition(" ")
+    state = "the site accepted it" if outcome == "accepted" else "its outcome is unknown"
+    return (f"Not sent. The same was already sent{' with ' + tool if tool else ''}, and {state}. Read the record again to see "
+            "its effect. Only if the task itself asks for the same submission several times, add repeat with its exact words.")
 
 
 def unopened(web, pages):
@@ -941,8 +1023,8 @@ async def read_rendered(args, environment, web, urls, left, deadline):
 async def page_action(call, environment, web, deadline, required=()):
     """One browser step of the model: open a page, or use controls of the page it saw last."""
     args = json.loads(call.function.arguments)
-    if not web or not web.browser or not isinstance(args, dict) or set(args) - {"url", "actions"}:
-        raise ValueError("web_page takes only url and actions, and only on sites that need a browser.")
+    if not web or not web.browser or not isinstance(args, dict) or set(args) - {"url", "actions", "repeat"}:
+        raise ValueError("web_page takes only url, actions and repeat, and only on sites that need a browser.")
     web.changed, actions, address = 0, actions_of(args.get("actions") or []), args.get("url")
     if address is not None and address not in web.links:
         raise ValueError("This address did not appear as a link on any page read so far. Read the page that links to it first.")
@@ -963,13 +1045,16 @@ async def page_action(call, environment, web, deadline, required=()):
             raise ValueError("Nothing was done yet: " + "; ".join(questions) + ". Correct it. If it is right as it is, send "
                              "the same call again.")
     try:
-        answer = await browse(environment, execute, web, [address] if address else [], actions, deadline)
+        answer = await browse(environment, execute, web, [address] if address else [], actions, deadline,
+                              times_asked(args.get("repeat"), web.task))
     except TimeoutError:
         web.shown = ""
+        web.outcomes += ["unknown"] * bool(actions)
         return ("Timed out. The outcome is unknown. Open the page again and check it before any further action." if actions
                 else "The page did not load in time."), False
     register(web, answer)
     web.changed = len(answer["changes"])
+    web.outcomes += answer.get("outcomes", [])
     if not answer["pages"]:
         return "The page could not be opened.", False
     page = answer["pages"][-1]

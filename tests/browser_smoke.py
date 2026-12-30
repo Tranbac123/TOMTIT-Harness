@@ -51,7 +51,7 @@ addEventListener('hashchange', route); route(); fetch('http://other.local/track'
 
 class Shop(BaseHTTPRequestHandler):
     items = {f"I-{n:03}": {"name": f"Item {n}", "state": "open"} for n in range(60)}
-    writes, hosts = [], set()
+    writes, hosts, orders = [], set(), []
 
     def send(self, body, kind="application/json", status=200):
         body = body if isinstance(body, bytes) else json.dumps(body).encode()
@@ -71,6 +71,9 @@ class Shop(BaseHTTPRequestHandler):
                              else APP.encode(), "text/html" if path == "/" else "text/javascript")
         if path == "/plain":
             return self.send(b"<a href=/plain?x=1>Next</a><form><input name=q placeholder=Filter><button>Apply</button></form>" + query.encode(), "text/html")
+        if path == "/order":
+            return self.send(f"<p>Orders: {len(self.orders)}</p><form method=post action=/order><input type=hidden name=csrf value={time.time()}>"
+                             "<input name=what placeholder=What><input name=count value=1><button>Send order</button></form>".encode(), "text/html")
         if path.startswith("/files/"):
             return self.send(b"Attachment of " + path.encode(), "text/plain")
         if path == "/api/items":
@@ -91,6 +94,9 @@ class Shop(BaseHTTPRequestHandler):
             code = f"I-{len(self.items):03}"
             self.items[code] = {"name": data["name"], "state": "open"}
             return self.send({"code": code})
+        if self.path == "/order":
+            self.orders.append(body)
+            return self.send(b"<p>Ordered</p>", "text/html")
         if self.command == "PUT":
             self.items[self.path.rsplit("/", 1)[-1]].update(json.loads(body))
         self.send({})
@@ -184,7 +190,7 @@ async def main():
     text, ok = await act("web_page", actions=[*fill, {"do": "click", "control": save}])
     assert ok and "Sent: POST /api/items accepted (200)" in text and "Saved I-060" in text and web.changed == 1, text
     text, ok = await act("web_page", actions=[{"do": "click", "control": save}])
-    assert "already sent and accepted" in text and web.changed == 0, text
+    assert "already sent with web_page and accepted" in text and web.changed == 0, text
     assert [json.loads(b)["day"] for m, p, b in Shop.writes] == ["", "2026-12-31"]
 
     # A question in a dialog box, a new tab, and a file with a fragment in its link.
@@ -212,6 +218,24 @@ async def main():
     text, _ = await act("web_page", url=SITE + "/plain")
     text, _ = await act("web_page", actions=[{"do": "fill", "control": number(text, "Filter"), "text": "abc"}, {"do": "click", "control": number(text, "Apply")}])
     assert text.rstrip().endswith("q=abc"), text
+
+    # One form through both tools: whatever one has sent, the other does not send again, not even in a new browser process.
+    web.links.add(SITE + "/order")
+    async def order(what):
+        text, _ = await act("web_page", url=SITE + "/order")
+        return await act("web_page", actions=[{"do": "fill", "control": number(text, "What"), "text": what},
+                                              {"do": "click", "control": number(text, "Send order")}])
+    await act("web_read", urls=[SITE + "/order"])
+    form = next(i for i, f in enumerate(web.forms, 1) if f[2].endswith("/order"))
+    assert (await act("web_submit", form=form, fields={"what": "Lamp"}))[1]
+    text, _ = await order("Lamp ")
+    assert "already sent with web_submit and accepted" in text and web.changed == 0 and len(Shop.orders) == 1, text
+    text, ok = await order("Desk")
+    assert ok and web.changed == 1 and len(Shop.orders) == 2, text
+    await refused(act("web_submit", form=form, fields={"what": " Desk"}), "already sent with web_page")
+    Path("/tmp/tomtit-browser/socket").rename("/tmp/tomtit-browser/old-socket")  # the next step starts a new browser
+    text, _ = await order("Desk")
+    assert "already sent with web_page" in text and len(Shop.orders) == 2, text
 
     assert Shop.hosts == {"shop.local:8080"} and not any("ping" in p for _, p, _ in Shop.writes), (Shop.hosts, Shop.writes)
     assert "synthetic-value" not in Path("/tmp/tomtit-pages.json").read_text()

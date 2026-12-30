@@ -30,6 +30,7 @@ class Fixture:
         assert argv[:4] == ["python3", "-I", "-B", "-c"]
         params = [a.replace("/app/", str(self.root) + "/").replace("/tmp/tomtit-deps", self.deps)
                   .replace("/tmp/tomtit-variables", str(self.root / "variables"))
+                  .replace("/tmp/tomtit-sent", str(self.root / "sent"))
                   for a in argv[1:]]
         proc = await asyncio.create_subprocess_exec(sys.executable, *params, stdout=-1, stderr=-2)
         out, _ = await proc.communicate()  # like the real environment, which returns errors inside stdout
@@ -124,9 +125,7 @@ def test_web_scope_and_submissions():
         asyncio.run(web_action(submit, env, readonly.web, deadline))
     with pytest.raises(ValueError):
         asyncio.run(web_action(call("web_submit", form=1, fields={"hidden": "x"}), env, web, deadline))
-    assert asyncio.run(web_action(submit, env, web, deadline))[1]
-    with pytest.raises(ValueError):
-        asyncio.run(web_action(submit, env, web, deadline))
+    assert asyncio.run(web_action(submit, env, web, deadline))[1]  # a repetition is refused in the task, see test_ledger.py
     assert env.exec.await_count == 2
     asyncio.run(web_action(call("web_read", urls=[url], follow='"/home/"'), env, web, deadline))
     request = json.loads(shlex.split(env.exec.await_args.kwargs["command"])[-1])
