@@ -3,7 +3,7 @@
 import asyncio
 import os
 import time
-from collections import deque
+from collections import Counter, deque
 
 from openai import (
     APIConnectionError, APIError, AsyncOpenAI, InternalServerError, RateLimitError,
@@ -76,7 +76,7 @@ def size(messages):
 
 
 class Model:
-    window = deque()  # [time, tokens, model], shared by concurrent trials
+    window = deque()  # [time, tokens, model, route], shared by concurrent trials
     closed = {}  # model -> time until which the gateway refuses it for quota
 
     def __init__(self, connection):
@@ -87,6 +87,7 @@ class Model:
             raise ValueError("Missing or invalid Track 2 model connection")
         self.name = full.get(MODEL) if full.get(MODEL) in self.shares else next(iter(self.shares))  # also reads screens
         self.used = self.name  # the model of the last answer
+        self.route = {}  # why it was this one, and how long the request waited for quota
         self.screen = False  # only this model: positions on a screen were not checked with the others
         self.careful = False  # prefer a model that reasons, for checks
         self.retries = []  # error classes of the current call that were followed by another attempt
@@ -101,24 +102,31 @@ class Model:
     async def _reserve(self, estimate, deadline, names=()):
         """Book the tokens before sending, so requests in flight count towards the limit as well. The estimate is a
         number or a function of the model. Takes the first of the models that has room, or waits for one."""
+        names, waited = names or [self.name], 0
         while True:
             now = time.monotonic()
             while self.window and self.window[0][0] + 60 <= now:
                 self.window.popleft()
-            open_again = []
-            for name in names or [self.name]:
+            open_again, skipped = [], {}
+            for name in names:
                 limit = self.shares[name][0]
                 need = min(estimate(name) if callable(estimate) else estimate, limit)
                 if self.closed.get(name, 0) > now:
                     open_again.append(self.closed[name] - now)
-                elif len(self.window) < REQUESTS_PER_MINUTE and sum(
-                        n for _, n, model in self.window if model == name) + need <= limit:
-                    slot = [now, need, name]
+                    skipped[name] = "refused or failed"
+                elif len(self.window) >= REQUESTS_PER_MINUTE:
+                    skipped[name] = "request limit"
+                elif sum(slot[1] for slot in self.window if slot[2] == name) + need > limit:
+                    skipped[name] = "token limit"
+                else:
+                    slot = [now, need, name, {"at": round(now, 1), "first_choice": names[0], "waited": round(waited, 1),
+                                              **({"skipped": skipped} if skipped else {})}]
                     self.window.append(slot)
                     return slot
             wait = min(open_again + [slot[0] + 60 - now for slot in list(self.window)[:1]])
             if now + wait >= deadline:
                 raise TimeoutError("Insufficient time for quota window")
+            waited += max(wait, 0.05)
             await asyncio.sleep(max(wait, 0.05))
 
     async def complete(self, messages, tools, required, deadline):
@@ -128,9 +136,10 @@ class Model:
         names = [self.name] if self.screen else list(self.shares)
         if self.careful:
             names.sort(key=lambda n: self.shares[n][1].keys() <= {"temperature"})
-        for attempt in range(len(WAITS) + 1):
+        failed = Counter()
+        while True:
             slot = await self._reserve(lambda n: int(chars * self.ratio[n]) + images + self.reply[n], deadline, names)
-            name = slot[2]
+            name, attempt = slot[2], failed[slot[2]]
             timeout = min(120, deadline - time.monotonic())
             if timeout <= 0:
                 raise TimeoutError("Model deadline reached")
@@ -142,7 +151,7 @@ class Model:
                         model=name, messages=messages, max_tokens=MAX_TOKENS,
                         stream=False, timeout=timeout, **self.shares[name][1], **options,
                     )
-                self.used = name
+                self.used, self.route = name, slot[3]
                 if response.usage:
                     slot[1] = response.usage.total_tokens
                     # Follow long replies at once and short ones slowly.
@@ -161,6 +170,7 @@ class Model:
                 if not transient or attempt == len(WAITS):
                     raise exc from None
                 wait = quota_wait(exc, attempt) if isinstance(exc, RateLimitError) else WAITS[attempt]
+                failed[name] += 1
                 if len(names) > 1:
                     self.closed[name], wait = time.monotonic() + wait, 0  # another model can answer now
                 if time.monotonic() + wait >= deadline:

@@ -109,6 +109,32 @@ def test_a_refusal_for_quota_moves_the_step_on(setup):
     assert [name for _, name, _ in sent] == ["v-swift", "v-pro", "v-pro", "v-pro"] and clock.now < 1010
 
 
+def test_switches_and_waits_are_recorded(setup):
+    client, clock, sent = setup(THREE)
+    routes = []
+    for _ in range(25):
+        ask(client, clock, 1)
+        routes.append((client.used, client.route))
+    assert routes[0] == ("x/v-swift", {"at": 1000.0, "first_choice": "x/v-swift", "waited": 0})
+    assert all(("skipped" in r) == (used != "x/v-swift") for used, r in routes)
+    assert {"x/v-swift": "token limit"} in [r.get("skipped") for _, r in routes] and any(r["waited"] > 5 for _, r in routes)
+
+
+def test_a_short_outage_is_survived(setup):
+    """Every model gets its own retries, so three models do not use them up in two seconds."""
+    from openai import APIConnectionError
+    def down(sent):
+        if sent[-1][0] < 1015:
+            raise APIConnectionError(request=httpx.Request("POST", "https://example.invalid"))
+    client, clock, sent = setup(THREE, down)
+    ask(client, clock, 1, chars=4000)
+    assert clock.now < 1040 and len(client.retries) >= 4
+    client, clock, sent = setup(THREE, lambda sent: (_ for _ in ()).throw(APIConnectionError(request=httpx.Request("POST", "https://e.invalid"))))
+    with pytest.raises(APIConnectionError):
+        ask(client, clock, 1, chars=4000)
+    assert len(sent) <= 12
+
+
 @pytest.mark.parametrize("bad", ["v-swift:61000", "v-swift:0:off", "v-swift:1000:off,v-swift:1000:off", "v-swift:1000:low", "other:1000:off"])
 def test_invalid_shares_are_errors(setup, bad):
     with pytest.raises(ValueError):
