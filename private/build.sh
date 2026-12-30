@@ -7,7 +7,7 @@ src=$out/src; mkdir "$src"
 # Only committed files, so no key, log or cache can slip in.
 git -C "$here/.." archive HEAD kit/tomtit | tar x --strip-components=1 -C "$src"
 git -C "$here/.." archive HEAD private | tar x --strip-components=1 -C "$src"
-rm "$src/build.sh" "$src/check.sh"
+rm "$src"/*.sh
 chmod -R a+rX "$src"
 docker build --platform linux/amd64 -t "$image" "$src"
 (cd "$src" && COPYFILE_DISABLE=1 zip -qrX ../code.zip .)
