@@ -20,6 +20,9 @@ MAX_TOKENS = 8192
 MODEL = os.environ.get("TOMTIT_MODEL", "v-swift")
 REASONING = os.environ.get("TOMTIT_REASONING", "off")  # off, on (Flash, Swift), low, medium or xhigh (Pro)
 TEMPERATURE = os.environ.get("TOMTIT_TEMPERATURE", "")  # empty: the service default
+# The team key has a separate token share for each model. With TOMTIT_SHARES a step goes to the first model of the list
+# that has room, instead of waiting for one share while the others stay unused. Entries: name:tokens a minute:reasoning.
+SHARES = os.environ.get("TOMTIT_SHARES", "")
 WAITS = (2, 10, 20)
 QUOTA_WAITS = (20, 40, 61)  # after a refusal for quota, if the gateway does not say how long
 
@@ -34,6 +37,21 @@ def settings(model, reasoning, temperature=""):
     if model in ("v-flash", "v-swift") and reasoning == "on":
         return {**options, "extra_body": {"chat_template_kwargs": {"enable_thinking": True}}}
     raise ValueError(f"{model} has no reasoning setting {reasoning!r}")
+
+
+def configuration():
+    return SHARES or f"{MODEL}:{TOKENS_PER_MINUTE}:{REASONING}"
+
+
+def shares(text):
+    """Model -> (tokens per minute, request options), in order of preference."""
+    found = {}
+    for entry in text.split(","):
+        name, limit, reasoning = entry.strip().split(":")
+        if name in found or int(limit) < 1:
+            raise ValueError(f"Invalid share {entry!r}")
+        found[name] = int(limit), settings(name, reasoning, TEMPERATURE)
+    return found
 
 
 def quota_wait(exc, attempt):
@@ -58,37 +76,45 @@ def size(messages):
 
 
 class Model:
-    window = deque()  # [time, tokens], shared by concurrent trials
+    window = deque()  # [time, tokens, model], shared by concurrent trials
+    closed = {}  # model -> time until which the gateway refuses it for quota
 
     def __init__(self, connection):
         names = [s.strip() for s in os.environ["VNPTAI_MODELS"].split(",")]
-        self.name = next((n for n in names if n.rsplit("/", 1)[-1] == MODEL), None)
-        if not (self.name and self.name in names and connection.resolved_base_url
-                and connection.api_key):
+        full = {n.rsplit("/", 1)[-1]: n for n in names if n}
+        self.shares = {full.get(name): share for name, share in shares(configuration()).items()}
+        if None in self.shares or not (connection.resolved_base_url and connection.api_key):
             raise ValueError("Missing or invalid Track 2 model connection")
-        self.settings = settings(MODEL, REASONING, TEMPERATURE)
+        self.name = next(iter(self.shares))  # the first choice, and the only one for pictures
+        self.used = self.name  # the model of the last answer
         self.retries = []  # error classes of the current call that were followed by another attempt
         self.client = AsyncOpenAI(
             api_key=connection.api_key, base_url=connection.resolved_base_url,
             max_retries=0, timeout=120,
         )
-        self.ratio = 0.4  # tokens per character, corrected by reported usage
-        self.reply = 1200  # tokens per reply, corrected by reported usage
-        self.limit = TOKENS_PER_MINUTE
+        self.ratio = dict.fromkeys(self.shares, 0.4)  # tokens per character, corrected by reported usage
+        self.reply = dict.fromkeys(self.shares, 1200)  # tokens per reply, corrected by reported usage
+        self.limit = self.shares[self.name][0]
 
-    async def _reserve(self, estimate, deadline):
-        """Book the tokens before sending, so requests in flight count towards the limit as well."""
-        estimate = min(estimate, self.limit)
+    async def _reserve(self, estimate, deadline, names=()):
+        """Book the tokens before sending, so requests in flight count towards the limit as well. The estimate is a
+        number or a function of the model. Takes the first of the models that has room, or waits for one."""
         while True:
             now = time.monotonic()
             while self.window and self.window[0][0] + 60 <= now:
                 self.window.popleft()
-            if (len(self.window) < REQUESTS_PER_MINUTE
-                    and sum(n for _, n in self.window) + estimate <= self.limit):
-                slot = [now, estimate]
-                self.window.append(slot)
-                return slot
-            wait = self.window[0][0] + 60 - now
+            open_again = []
+            for name in names or [self.name]:
+                limit = self.shares[name][0]
+                need = min(estimate(name) if callable(estimate) else estimate, limit)
+                if self.closed.get(name, 0) > now:
+                    open_again.append(self.closed[name] - now)
+                elif len(self.window) < REQUESTS_PER_MINUTE and sum(
+                        n for _, n, model in self.window if model == name) + need <= limit:
+                    slot = [now, need, name]
+                    self.window.append(slot)
+                    return slot
+            wait = min(open_again + [slot[0] + 60 - now for slot in list(self.window)[:1]])
             if now + wait >= deadline:
                 raise TimeoutError("Insufficient time for quota window")
             await asyncio.sleep(max(wait, 0.05))
@@ -97,8 +123,10 @@ class Model:
         chars = size(messages) + len(str(tools or ""))
         images = 3200 * sum(isinstance(m.get("content"), list) for m in messages)
         self.retries = []
+        names = [self.name] if images else list(self.shares)  # coordinates were only checked with the first choice
         for attempt in range(len(WAITS) + 1):
-            slot = await self._reserve(int(chars * self.ratio) + images + self.reply, deadline)
+            slot = await self._reserve(lambda n: int(chars * self.ratio[n]) + images + self.reply[n], deadline, names)
+            name = slot[2]
             timeout = min(120, deadline - time.monotonic())
             if timeout <= 0:
                 raise TimeoutError("Model deadline reached")
@@ -107,16 +135,17 @@ class Model:
             try:
                 async with asyncio.timeout(timeout):
                     response = await self.client.chat.completions.create(
-                        model=self.name, messages=messages, max_tokens=MAX_TOKENS,
-                        stream=False, timeout=timeout, **self.settings, **options,
+                        model=name, messages=messages, max_tokens=MAX_TOKENS,
+                        stream=False, timeout=timeout, **self.shares[name][1], **options,
                     )
+                self.used = name
                 if response.usage:
                     slot[1] = response.usage.total_tokens
                     # Follow long replies at once and short ones slowly.
-                    self.reply = max(1200, response.usage.completion_tokens,
-                                     int(0.7 * self.reply + 0.3 * response.usage.completion_tokens))
+                    self.reply[name] = max(1200, response.usage.completion_tokens,
+                                           int(0.7 * self.reply[name] + 0.3 * response.usage.completion_tokens))
                     if not images and chars > 2000:
-                        self.ratio = min(0.7, max(0.2, response.usage.prompt_tokens / chars))
+                        self.ratio[name] = min(0.7, max(0.2, response.usage.prompt_tokens / chars))
                 return response
             except (APIError, TimeoutError) as exc:
                 # Preserve the SDK exception class for track2, suppress gateway body.
@@ -128,6 +157,8 @@ class Model:
                 if not transient or attempt == len(WAITS):
                     raise exc from None
                 wait = quota_wait(exc, attempt) if isinstance(exc, RateLimitError) else WAITS[attempt]
+                if len(names) > 1:
+                    self.closed[name], wait = time.monotonic() + wait, 0  # another model can answer now
                 if time.monotonic() + wait >= deadline:
                     raise exc from None
                 self.retries.append(type(exc).__name__)

@@ -169,7 +169,7 @@ def test_requests_in_flight_count_towards_the_limit(monkeypatch):
     clients = [model.Model(connection("example/v-swift")) for _ in range(3)]
     sent = []
     async def create(**kwargs):
-        sent.append(sum(n for _, n in model.Model.window))
+        sent.append(sum(slot[1] for slot in model.Model.window))
         await asyncio.sleep(0.2)
         return SimpleNamespace(usage=None)
     for client in clients:
