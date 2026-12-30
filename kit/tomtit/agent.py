@@ -499,6 +499,7 @@ class TomtitAgent(BaseAgent):
                 context.n_output_tokens = (context.n_output_tokens or 0) + usage.completion_tokens
             state.steps[-1]["extra"].setdefault("located", []).append({
                 "target": target.replace(key, "[redacted]"), "response_id": response.id, "model_name": getattr(model, "used", model.name),
+                "route": getattr(model, "route", {}),
                 "answer": ((calls[0].function.arguments if calls else response.choices[0].message.content if response.choices
                             else "") or "").replace(key, "[redacted]")[:6000],
                 "prompt_tokens": usage.prompt_tokens if usage else None,
@@ -526,9 +527,8 @@ class TomtitAgent(BaseAgent):
                 state.messages.append({"role": "user", "content": REVIEW_PROMPT + await self._notes(state, environment)})
                 tools = [REVIEW]
             required = bool(gui) or not state.verified or auditing or reviewing  # a screen task ends through finish
-            model.careful = auditing or reviewing
+            model.careful = auditing or reviewing  # stays set until the next request, and is recorded with the step
             response = await model.complete(state.messages, tools, required, state.deadline)
-            model.careful = False
             if not response.id or not response.id.strip() or not response.choices:
                 raise ValueError("Missing VNPT response ID or choices")
             choice = response.choices[0]
@@ -541,6 +541,7 @@ class TomtitAgent(BaseAgent):
                     "message": content, "model_name": getattr(model, "used", model.name),
                     "extra": {"response_id": response.id, "finish_reason": choice.finish_reason,
                               "returned_model": getattr(response, "model", None),
+                              **({"route": {**model.route, "check": model.careful}} if getattr(model, "route", None) else {}),
                               **({"retries": model.retries} if getattr(model, "retries", None) else {})}}
             if response.usage:
                 usage = response.usage
