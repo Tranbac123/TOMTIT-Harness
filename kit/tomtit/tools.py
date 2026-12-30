@@ -10,7 +10,7 @@ import time
 from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
 from types import SimpleNamespace
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, unquote, urlsplit
 
 from .constraints import absent, violations
 from .gui import FINISH, SCREEN, Gui, gui_scope
@@ -84,6 +84,7 @@ class Web:
     submitted: set = field(default_factory=set)
     questioned: set = field(default_factory=set)  # submissions refused once for the model to confirm
     files: dict = field(default_factory=dict)
+    pending: int = 0  # form that still has to confirm the last submission
 
     def __post_init__(self):
         self.links.add(self.start)
@@ -348,7 +349,8 @@ def observed_attachment(contract, path):
         return None
     site = urlsplit(contract.web.start)
     found = sorted(link for link in contract.web.links if (parts := urlsplit(link)).scheme == site.scheme
-                   and parts.netloc == site.netloc and PurePosixPath(parts.path).name == name)
+                   and parts.netloc == site.netloc and name in
+                   [PurePosixPath(unquote(parts.path)).name, *(v for _, v in parse_qsl(parts.query))])
     if len(found) > 1:
         raise ValueError(f"{len(found)} attachments are named {name}: " + " ".join(found[:5]) + ". Give the full address.")
     return found[0] if found else None
@@ -464,6 +466,7 @@ from bs4 import BeautifulSoup
 from pathlib import Path
 request = json.loads(sys.argv[1])
 origin = url.urlsplit(request['urls'][0])
+POSTED = Path('/tmp/tomtit-posted')  # with hidden fields, so scripts cannot read it
 cookie = Path('/app/.session').read_text().strip()
 if not cookie.startswith('session=') or any(v in cookie for v in '\\r\\n'):
     sys.exit('Invalid session')
@@ -488,8 +491,30 @@ def fetch(address, data=None):
         if kind != 'text/html':
             return response.geturl(), attachment(response, kind, body)
         return response.geturl(), BeautifulSoup(body, 'html.parser')
+def suffix_of(kind, body):
+    for start, suffix in ((b'%PDF-', '.pdf'), (b'\\x89PNG', '.png'), (b'\\xff\\xd8\\xff', '.jpg'), (b'\\x1f\\x8b', '.gz')):
+        if body.startswith(start):
+            return suffix
+    if body[:4] == b'RIFF' and body[8:12] == b'WEBP':
+        return '.webp'
+    if body.startswith(b'PK'):
+        import io, zipfile
+        try:
+            names = zipfile.ZipFile(io.BytesIO(body)).namelist()
+        except zipfile.BadZipFile:
+            names = []
+        return next((s for part, s in (('xl/', '.xlsx'), ('word/', '.docx'), ('ppt/', '.pptx'))
+                     if any(n.startswith(part) for n in names)), '.zip')
+    return {'text/csv': '.csv', 'text/plain': '.txt', 'application/json': '.json', 'text/xml': '.xml',
+            'application/xml': '.xml'}.get(kind, '')
 def attachment(response, kind, body):
-    name = response.headers.get_filename() or url.unquote(url.urlsplit(response.geturl()).path).split('/')[-1]
+    # The name the site gives: in the header, the path or a parameter such as ?name=list.pdf. The bytes stay as they are.
+    parts = url.urlsplit(response.geturl())
+    given = [response.headers.get_filename() or '', url.unquote(parts.path).split('/')[-1]]
+    given += [value.split('/')[-1] for _, value in url.parse_qsl(parts.query)]
+    name = next((n for n in given if re.search(r'\\.[A-Za-z][A-Za-z0-9]{1,4}$', n)), '')
+    name = name or (given[0] or given[1] or 'attachment') + suffix_of(kind, body)
+    original = name
     name = re.sub(r'[^\\w.-]', '_', name).lstrip('.') or 'attachment'
     folder = Path('/tmp/tomtit-files/')
     folder.mkdir(exist_ok=True)
@@ -505,11 +530,11 @@ def attachment(response, kind, body):
         doc.close()
     elif kind.startswith('text/') or kind.endswith(('xml', 'json')):
         text = body.decode('utf-8-sig', 'replace')
-    return {'file': str(path), 'text': text or 'No text. Use view_image for images and scans, or run_shell.'}
+    return {'file': str(path), 'name': original, 'text': text or 'No text. Use view_image for images and scans, or run_shell.'}
 def fields(form):
     return [e for e in form.select('[name]') if e.name in ('textarea','select','input','button')
             and not e.has_attr('disabled') and e.get('type','').lower() not in ('hidden','password','file')]
-def describe(address, page):
+def describe(address, page, posted=''):
     if isinstance(page, dict):
         return {'url':address, 'links':[], 'forms':[], 'tables':[], **page}
     tables = [[[' '.join(cell.stripped_strings) for cell in row.find_all(['th', 'td'])]
@@ -533,15 +558,23 @@ def describe(address, page):
         controls = {}
         for e in fields(form):
             values = [o.get('value',o.text) for o in e.select('option')]
-            controls[e['name']] = values or e.get('value',e.get('placeholder',''))
-        forms.append([address, idx, action, controls])
+            value = values or e.get('value',e.get('placeholder',''))
+            if e['name'] in controls and (e.name == 'button' or e.get('type','').lower() in ('radio','checkbox','submit')):
+                # Several buttons or choices share one name. All of them are shown, none is chosen here.
+                before = controls[e['name']]
+                value = (before if isinstance(before, list) else [before]) + [value]
+            controls[e['name']] = value
+        forms.append([address, idx, action, controls, posted])
     for tag in page.select('tr,li,p,br,h1,h2,h3,div'):
         tag.append('\\n')
     text = '\\n'.join(' '.join(row.split()) for row in page.get_text(' ').splitlines() if row.strip())
     return {'url':address, 'links':list(dict.fromkeys(links)), 'forms':forms, 'text':text, 'tables':tables}
 def submit():
-    address, idx, action, controls = request['form']
-    actual, page = fetch(address)
+    address, idx, action, controls, posted = request['form']
+    if posted:  # a page that only exists as the answer to a submission, such as a confirmation
+        actual, page = address, BeautifulSoup((POSTED / posted).read_bytes(), 'html.parser')
+    else:
+        actual, page = fetch(address)
     form = page.select('form')[idx]
     if actual != address or form.get('method','').lower() != 'post' or url.urljoin(actual,form.get('action','')) != action:
         raise ValueError('Form changed')
@@ -555,13 +588,33 @@ def submit():
         sys.exit('UNSEEN ' + ', '.join(unseen))
     data = [(e['name'],e.get('value','')) for e in form.select('input[type=hidden][name]')]
     data.extend(supplied.items())
-    return describe(*fetch(action, url.urlencode(data).encode()))
+    actual, page = fetch(action, url.urlencode(data).encode())
+    if isinstance(page, dict):
+        return describe(actual, page)
+    body = str(page).encode()
+    name = hashlib.sha256(actual.encode() + body).hexdigest()
+    POSTED.mkdir(mode=0o700, exist_ok=True)
+    (POSTED / name).write_bytes(body)
+    posted = name if actual == action else ''
+    # A confirmation carries the same submission on: only buttons are left, and it goes to the same address or
+    # holds the values just sent.
+    sent = {v for v in supplied.values() if v.strip()}
+    confirm = None
+    for idx, form in enumerate(page.select('form')):
+        held = {e.get('value','') for e in form.select('input[type=hidden]')}
+        if (posted and form.get('method','').lower() == 'post' and held
+                and all(e.name == 'button' or e.get('type','').lower() == 'submit' for e in fields(form))
+                and (url.urljoin(actual, form.get('action','')) == action or sent and sent <= held)):
+            confirm = idx
+            break
+    return {**describe(actual, page, posted), 'confirm': confirm}
 pages, unread, failed = [], [], []
 def keep(page):
     line = json.dumps(page, ensure_ascii=False)
     if cookie in line or cookie.partition('=')[2] in line:
         sys.exit('Session redacted')
-    line = json.dumps({k: page[k] for k in ('url','text','links','tables','file') if k in page}, ensure_ascii=False)
+    line = json.dumps({k: page[k] for k in ('url','text','links','tables','file') if k in page}
+                      | {'forms': [{'action': f[2], 'fields': f[3]} for f in page['forms']]}, ensure_ascii=False)
     with open('/tmp/tomtit-pages.json', 'a', encoding='utf-8') as cache:
         cache.write('\\n' + line + '\\n')
     page.pop('tables')
@@ -658,7 +711,9 @@ async def web_action(call, environment, web, deadline, required=()):
             raise ValueError('web_submit takes form (a number) and fields (an object), such as '
                              '{"form": 1, "fields": {"name": "value"}}.')
         if type(idx) is not int or not 1 <= idx <= len(web.forms):
-            raise ValueError(f"No form {idx}. Forms seen so far: {len(web.forms)}. Read the page that shows the form.")
+            known = "; ".join(f"{i} on {f[0]} with {', '.join(f[3]) or 'no fields'}" for i, f in
+                              list(enumerate(web.forms, 1))[-6:])
+            raise ValueError(f"No form {idx}. Forms seen so far: {known or 'none'}. Read the page that shows the form.")
         form = web.forms[idx - 1]
         if unknown := set(fields) - set(form[3]):
             raise ValueError(f"Form {idx} has no field {', '.join(sorted(unknown))}. Its fields: {', '.join(form[3])}.")
@@ -666,7 +721,7 @@ async def web_action(call, environment, web, deadline, required=()):
             raise ValueError(f"Field values must be strings: {', '.join(wrong)}.")
         if len(json.dumps(fields)) > 8000:
             raise ValueError("The field values exceed 8000 characters.")
-        signature = json.dumps([form[:3], fields], sort_keys=True)
+        signature = json.dumps([form[:3], form[4:], fields], sort_keys=True)
         if signature in web.submitted:
             raise ValueError("This exact submission was already sent. Read the page again to see its effect.")
         errors, questions = check_payload(fields, form, required)
@@ -741,13 +796,15 @@ async def web_action(call, environment, web, deadline, required=()):
     if not posting and left:
         rest["listed"] = left
     summary = []
+    web.pending = 0
     for page in pages:
         web.visited.add(page["url"])
         web.links.update(page["links"])
         text = page["text"]
         if page.get("file"):
             web.files[page["url"]] = page["file"]
-            text = f"Saved as {page['file']}\n" + text
+            named = "" if page["file"].endswith("/" + page.get("name", "")) else f" (named {page.get('name')} on the site)"
+            text = f"Saved as {page['file']}{named}\n" + text
         if len(pages) > 1:
             text = text[:max(150, min(550, 7000 // len(pages)))]
         elif not offset and len(text) > 4000:
@@ -759,6 +816,8 @@ async def web_action(call, environment, web, deadline, required=()):
                 if form not in web.forms:
                     web.forms.append(form)
                 summary.append(f"POST form {web.forms.index(form)+1} {form[2]} {form[3]}")
+                if page.get("confirm") == form[1]:
+                    web.pending = web.forms.index(form) + 1
     text = "\n".join(summary)
     chunk = text[offset:offset+8000]
     if len(text) > offset+8000:
@@ -771,6 +830,9 @@ async def web_action(call, environment, web, deadline, required=()):
         chunk += f"\n[{rest['listed']} more unread URLs in the list. Repeat the call.]"
     if rest.get("failed"):
         chunk += "\n[Could not be read: " + " ".join(rest["failed"]) + "]"
+    if web.pending:
+        chunk += (f"\n[The site shows form {web.pending} to confirm this submission, so it is probably not saved yet. Compare the "
+                  f"values above with the task. If they are right, submit form {web.pending} once, then read the record again.]")
     return f"Cached {len(web.visited)} pages in web_pages.\n" + chunk, True
 
 

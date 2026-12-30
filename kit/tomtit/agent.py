@@ -451,7 +451,7 @@ class TomtitAgent(BaseAgent):
                             elif ok:
                                 state.unconfirmed = False
                             if ok and call.function.name == "web_submit":
-                                state.changes += 1
+                                state.changes += not state.contract.web.pending
                                 progress.changed()
                         else:
                             text, ok = await dispatch(call, environment, state.contract, state.deadline, state.blocks)
