@@ -31,9 +31,11 @@ TOOLS = [{"type": "function", "function": {
 
 VIEW = {"type": "function", "function": {
     "name": "view_image",
-    "description": "Inspect an input image or one PDF page visually. Use the absolute path from the inventory.",
+    "description": "Inspect an input image or one PDF page visually. Use the absolute path from the inventory. The last two "
+                   "pictures stay visible, earlier ones are replaced by notes of what they show.",
     "parameters": {"type": "object", "properties": {
-        "path": {"type": "string"}, "page": {"type": "integer", "minimum": 1}},
+        "path": {"type": "string"}, "page": {"type": "integer", "minimum": 1},
+        "original": {"type": "boolean", "description": "Show the picture again although its notes exist, to check a detail."}},
         "required": ["path"], "additionalProperties": False},
 }}
 MAX_PAGES = 40  # pages read by one web_read call
@@ -363,10 +365,11 @@ def observed_attachment(contract, path):
     return found[0] if found else None
 
 
-async def view_image(call, environment, contract, deadline):
+async def view_image(call, environment, contract, deadline, notes=None):
+    """The picture, or the notes made from it when it was viewed before."""
     args = json.loads(call.function.arguments)
-    if not isinstance(args, dict) or set(args) - {"path", "page"}:
-        raise ValueError("view_image takes only path and page.")
+    if not isinstance(args, dict) or set(args) - {"path", "page", "original"}:
+        raise ValueError("view_image takes only path, page and original.")
     path, page = args.get("path"), args.get("page", 1)
     if (link := observed_attachment(contract, path)) and link not in contract.web.files:
         raise ValueError(f"This is the attachment {link}. Open it with web_read first, then view it by that address.")
@@ -376,6 +379,8 @@ async def view_image(call, environment, contract, deadline):
     if (path not in readable(contract) or not path.lower().endswith(IMAGES + (".pdf",))
             or type(page) is not int or page < 1 or (page != 1 and not path.lower().endswith(".pdf"))):
         raise ValueError("view_image needs the exact path of an input image or PDF, and a page number for PDFs only.")
+    if (note := (notes or {}).get(f"{path} page {page}")) and args.get("original") is not True:
+        return f"Image {path} page {page} was viewed before. Notes made from it:\n{note}", None
     result = await execute(environment, _VIEW, [path, str(page)], deadline)
     data = (result.stdout or "").strip()
     if result.return_code or not data or len(data) > 4_000_000:
