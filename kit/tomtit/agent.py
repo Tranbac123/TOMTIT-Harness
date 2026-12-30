@@ -41,7 +41,8 @@ Write outputs as soon as the evidence is sufficient."""
 
 AUDIT = """Before finishing, audit once with a tool. Reopen every output and compare it with each
 requirement of the task and each rule you read: keys, types, formats, counts, exclusions, reasons and
-totals. For changes made on the site, reread the affected pages. Correct anything wrong. Do not repeat a
+totals. Recompute calculated values from the sources with independent code and print every difference to the saved
+values. For changes made on the site, reread the affected pages. Correct anything wrong. Do not repeat a
 change that already took effect."""
 
 RECHECK = """The site was changed after your last reading of it. Read the affected pages once more and confirm that
@@ -139,7 +140,10 @@ class AgentState:
             left.append("read the changed pages once more and confirm that each change took effect exactly once")
         if left:
             return "Still open: " + "; ".join(left) + ".\nDo only this now. What is already confirmed needs no further check.", True
-        self.report = {"requirements": json.loads(arguments)["requirements"][:40]}
+        if not self.audited and self.deadline - time.monotonic() > 90:
+            self.audited = True
+            return "One independent check is left. " + AUDIT, True
+        self.report = {"requirements": json.loads(arguments)["requirements"]}
         self.status = "completed"
         return "Every requirement is confirmed. Finished.", True
 
@@ -396,12 +400,7 @@ class TomtitAgent(BaseAgent):
                 if choice.finish_reason == "stop" and state.verified and not gui:
                     evidence = state.contract.inputs or state.contract.web
                     if evidence and not state.audited and state.deadline - time.monotonic() > 90:
-                        state.audited = True
-                        if progress.unchanged >= 2:  # the results were already checked after the last change
-                            state.messages.append({"role": "assistant", "content": content or "Done."})
-                            reviewing = True
-                            continue
-                        auditing = True
+                        state.audited = auditing = True
                         state.messages += [{"role": "assistant", "content": content or "Done."},
                                            {"role": "user", "content": AUDIT + await self._notes(state, environment)}]
                         continue
@@ -440,7 +439,9 @@ class TomtitAgent(BaseAgent):
                                                               state.requirements, ask)
                             ok = image is not None
                         elif name == "review" and reviewing:
+                            audited = state.audited
                             text, ok = state.review(call.function.arguments)
+                            auditing = state.audited and not audited
                         elif call.function.name == "finish" and gui:
                             text, ok = state.finish(call.function.arguments)
                         elif call.function.name in ("web_read", "web_submit"):

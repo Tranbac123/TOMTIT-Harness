@@ -52,8 +52,8 @@ def shell(command):
     return "run_shell", {"command": command}
 
 
-def review(*items):
-    return "review", {"requirements": [{"requirement": r, "shown_by": s, "met": m} for r, s, m in items]}
+def review(*items, doubts=()):
+    return "review", {"requirements": [{"requirement": r, "shown_by": s, "met": m} for r, s, m in items], "doubts": list(doubts)}
 
 
 TASK = "Copy /app/files/a.txt to /app/output/b.txt"
@@ -89,6 +89,8 @@ def test_a_result_is_new_again_after_a_change():
 def test_a_claim_without_evidence_stays_open():
     args = review(("a", "row 3", True), ("b", " ", True), ("c", "row 4", False))[1]
     assert open_items(json.dumps(args)) == ["b", "c"]
+    args = {"requirements": json.dumps(args["requirements"])[1:-1], "doubts": ["None.", "row 9 has 12, the output says 10"]}
+    assert open_items(json.dumps(args)) == ["b", "c", "explain or correct: row 9 has 12, the output says 10"]
     for bad in ('{"requirements": []}', '[]', '{"requirements": ["a"]}'):
         with pytest.raises(ValueError):
             open_items(bad)
@@ -100,7 +102,9 @@ def test_endless_checking_ends_with_a_review(tmp_path, monkeypatch):
             return review(("b.txt equals a.txt", "5", True))
         return WRITE if n == 1 else shell(f"print({n}, open('/app/output/b.txt').read())")
     script, trace = play(tmp_path, monkeypatch, TASK, replies)
-    assert trace["extra"]["status"] == "completed" and len(script.seen) == REVIEWS[0] + 1
+    # Five checks, a review, one audit that needs a tool, and more checks until the second review ends it.
+    assert trace["extra"]["status"] == "completed" and len(script.seen) == sum(REVIEWS[:2]) + 1
+    assert sum("One independent check is left" in str(m[-1]["content"]) for _, m in script.seen) == 1
     assert trace["extra"]["completion"]["requirements"][0]["shown_by"] == "5"
 
 
@@ -115,16 +119,8 @@ def test_a_review_names_the_open_work(tmp_path, monkeypatch):
             return shell("open('/app/output/b.txt','w').write('5X')")
         return WRITE if n == 1 else shell(f"print({n}, open('/app/output/b.txt').read())")
     script, trace = play(tmp_path, monkeypatch, TASK, replies)
-    assert trace["extra"]["status"] == "completed" and reviews == 2
+    assert trace["extra"]["status"] == "completed" and reviews == 3  # open, then met, then met after the audit
     assert (tmp_path / "output" / "b.txt").read_text() == "5X"
-
-
-def test_no_audit_when_the_result_was_already_checked(tmp_path, monkeypatch):
-    from tomtit.agent import AUDIT
-    check = [shell(f"print({n}, open('/app/output/b.txt').read())") for n in range(2)]
-    script, trace = play(tmp_path, monkeypatch, TASK, [WRITE, *check, None, review(("copy", "5", True))])
-    assert trace["extra"]["status"] == "completed" and AUDIT not in json.dumps(script.seen[-1][1])
-    assert script.seen[-1][0] == ["review"]
 
 
 def test_saving_the_same_workbook_again_is_no_change(tmp_path):
@@ -167,7 +163,7 @@ def test_a_loop_after_saving_leads_to_the_review(tmp_path, monkeypatch):
             return review(("copy", "5", True))
         return WRITE if n == 1 else shell("print(open('/app/output/b.txt').read())")
     script, trace = play(tmp_path, monkeypatch, TASK, replies)
-    assert trace["extra"]["status"] == "completed" and len(script.seen) == 5
+    assert trace["extra"]["status"] == "completed" and len(script.seen) <= 9
 
 
 def test_a_hopeless_run_writes_what_it_has(tmp_path, monkeypatch):

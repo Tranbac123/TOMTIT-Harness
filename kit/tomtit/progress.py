@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 
 STEPS, SCREEN_STEPS = 40, 90  # the plan. Productive runs get more, up to the ceiling
 EXTENSION, CEILING = 10, 120
-REVIEWS = (5, 7, 10)  # steps without a change of the results before each review
+REVIEWS = (5, 5, 8, 8)  # steps without a change of the results before each review
 RECOVERIES = 3  # the last one asks for the outputs only
 
 REVIEW = {"type": "function", "function": {
@@ -16,14 +16,18 @@ REVIEW = {"type": "function", "function": {
     "parameters": {"type": "object", "properties": {"requirements": {
         "type": "array", "minItems": 1, "items": {"type": "object", "properties": {
             "requirement": {"type": "string", "description": "One explicit requirement of the task, in a few words."},
-            "shown_by": {"type": "string", "description": "The value or line in a tool result above that shows it. "
-                                                          "Empty if no result shows it."},
-            "met": {"type": "boolean"}}, "required": ["requirement", "shown_by", "met"]}}},
-        "required": ["requirements"], "additionalProperties": False},
+            "shown_by": {"type": "string", "description": "Quote the value or line of the saved output or the site that shows "
+                                                          "it, from a tool result above. Code is no evidence. Empty if no result shows it."},
+            "met": {"type": "boolean"}}, "required": ["requirement", "shown_by", "met"]}},
+        "doubts": {"type": "array", "items": {"type": "string"},
+                   "description": "Every value in the results above that does not fit the saved output or was left "
+                                  "unexplained, such as a larger value than the reported maximum. Empty if there is none."}},
+        "required": ["requirements", "doubts"], "additionalProperties": False},
 }}
 REVIEW_PROMPT = """The results are saved and have not changed for a while. Call review now. List each explicit requirement of
 the task once: files, fields, formats, scope, exclusions, rules from documents, changes on the site. Set met to true
-only if a tool result above already shows it. Do not add requirements the task does not state."""
+only if a tool result above already shows it. Do not add requirements the task does not state. Then compare the values
+printed above with the saved output and name every contradiction in doubts."""
 
 
 def body(text):
@@ -33,13 +37,17 @@ def body(text):
 
 
 def open_items(arguments):
-    """Requirements a review leaves open. A claim without evidence counts as open."""
+    """Requirements and doubts a review leaves open. A claim without evidence counts as open."""
     args = json.loads(arguments)
-    items = args.get("requirements") if isinstance(args, dict) else None
+    items, doubts = (args.get("requirements"), args.get("doubts") or []) if isinstance(args, dict) else (None, [])
+    if isinstance(items, str):  # the list came as text
+        items = json.loads(items if items.lstrip().startswith("[") else f"[{items}]")
     if not isinstance(items, list) or not items or not all(isinstance(i, dict) for i in items):
         raise ValueError("review needs requirements as a JSON array of objects.")
     return [str(i.get("requirement", ""))[:300] for i in items
-            if i.get("met") is not True or not str(i.get("shown_by") or "").strip()]
+            if i.get("met") is not True or not str(i.get("shown_by") or "").strip()] + [
+        "explain or correct: " + str(d)[:300] for d in (doubts if isinstance(doubts, list) else [doubts])
+        if len(str(d).strip()) > 5 and not re.match(r"(none|no |không có)", str(d).strip(), re.I)]
 
 
 @dataclass
