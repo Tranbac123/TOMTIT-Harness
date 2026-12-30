@@ -9,12 +9,12 @@ from openai import (
     APIConnectionError, APIError, AsyncOpenAI, InternalServerError, RateLimitError,
 )
 
-# Documented team quota for V Swift is 66,700 tokens/minute and 20 requests/minute
-# for the key. Trials of one batch run in one process, so they share this window.
-# Documented tokens per minute of each model, less a margin for estimates that turn out low.
-LIMITS = {"v-flash": 74000, "v-swift": 61000, "v-pro": 49000}
-TOKENS_PER_MINUTE = int(os.environ.get("TOMTIT_TPM", "0"))  # overrides the documented limit
-REQUESTS_PER_MINUTE = int(os.environ.get("TOMTIT_RPM", "18"))
+# Round 2 gives every task its own quota: 300,000 tokens and 30 requests per minute for all three models
+# together. The defaults keep a margin for estimates that turn out low.
+# The team key of Round 1 allows less (20 requests, V Swift 66,700 tokens) and is shared by all trials of a batch:
+# set TOMTIT_TPM=61000 and TOMTIT_RPM=18 for every run with that key.
+TOKENS_PER_MINUTE = int(os.environ.get("TOMTIT_TPM", "270000"))
+REQUESTS_PER_MINUTE = int(os.environ.get("TOMTIT_RPM", "27"))
 MAX_TOKENS = 8192
 # The one configuration used for every call of a run. Names and values are those of the organizer's API document.
 MODEL = os.environ.get("TOMTIT_MODEL", "v-swift")
@@ -65,7 +65,7 @@ class Model:
         )
         self.ratio = 0.4  # tokens per character, corrected by reported usage
         self.reply = 1200  # tokens per reply, corrected by reported usage
-        self.limit = TOKENS_PER_MINUTE or LIMITS.get(self.name.rsplit("/", 1)[-1], 49000)
+        self.limit = TOKENS_PER_MINUTE
 
     async def _reserve(self, estimate, deadline):
         """Book the tokens before sending, so requests in flight count towards the limit as well."""

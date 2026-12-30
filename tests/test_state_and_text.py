@@ -165,8 +165,8 @@ def test_requests_in_flight_count_towards_the_limit(monkeypatch):
     from tomtit import model
     monkeypatch.setattr(model.Model, "window", collections.deque())
     monkeypatch.setenv("VNPTAI_MODELS", "example/v-swift")
+    monkeypatch.setattr(model, "TOKENS_PER_MINUTE", 61000)  # as set for the team key
     clients = [model.Model(connection("example/v-swift")) for _ in range(3)]
-    assert clients[0].limit < 66700  # documented limit of this model
     sent = []
     async def create(**kwargs):
         sent.append(sum(n for _, n in model.Model.window))

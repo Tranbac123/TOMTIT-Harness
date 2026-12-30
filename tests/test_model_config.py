@@ -31,7 +31,7 @@ def test_configuration_is_sent_and_retries_are_recorded(monkeypatch):
     monkeypatch.setattr(model.Model, "window", deque())
     connection = NS(resolved_base_url="https://example.invalid/v1", model_id="example/v-swift", api_key="fixture")
     client, sent = model.Model(connection), []
-    assert client.name == "example/v-pro" and client.limit == model.LIMITS["v-pro"]
+    assert client.name == "example/v-pro"
     async def create(**options):
         sent.append(options)
         if len(sent) == 1:
@@ -48,3 +48,8 @@ def test_a_model_outside_the_official_list_is_refused(monkeypatch):
     monkeypatch.setattr(model, "MODEL", "other")
     with pytest.raises(ValueError, match="model connection"):
         model.Model(NS(resolved_base_url="https://example.invalid/v1", model_id="other", api_key="fixture"))
+
+
+def test_default_quota_is_that_of_one_round_2_task():
+    # 300,000 tokens and 30 requests per minute for all models together, with a margin.
+    assert 200000 < model.TOKENS_PER_MINUTE < 300000 and 20 < model.REQUESTS_PER_MINUTE < 30
